@@ -1,0 +1,2037 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# agy-account - Gestore Multi-Account Google per Google Antigravity CLI (AGY)
+# Permette di memorizzare e passare in modo permanente tra diversi account Google.
+# Supporta la condivisione unificata delle sessioni (/resume e --resume=<id>)
+# su qualsiasi account senza perdita di cronologia né conflitti di token.
+# ==============================================================================
+
+set -eo pipefail
+
+# ------------------------------------------------------------------------------
+# Configurazione Percorsi di Sistema
+# ------------------------------------------------------------------------------
+TRUE_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+if [ -z "$TRUE_HOME" ] || [ ! -d "$TRUE_HOME" ]; then
+    TRUE_HOME="${HOME%%/.agy-accounts*}"
+fi
+REAL_HOME="${TRUE_HOME:-${HOME:-/root}}"
+
+if [ -n "${AGY_ACCOUNTS_DIR:-}" ]; then
+    BASE_STORAGE_DIR="$AGY_ACCOUNTS_DIR"
+else
+    BASE_STORAGE_DIR="$REAL_HOME/.agy-accounts"
+fi
+
+AGY_REAL_DIR="$REAL_HOME/.gemini/antigravity-cli"
+AGY_REAL_TOKEN="$AGY_REAL_DIR/antigravity-oauth-token"
+PROFILES_DIR="$BASE_STORAGE_DIR/profiles"
+ACTIVE_FILE="$BASE_STORAGE_DIR/active"
+
+# Verifica che un file eseguibile sia il binario/launcher nativo agy e non il nostro wrapper
+is_native_agy() {
+    local candidate="$1"
+    [ -n "$candidate" ] && [ -x "$candidate" ] && [ ! -d "$candidate" ] || return 1
+    if command -v file >/dev/null 2>&1 && file -bL "$candidate" 2>/dev/null | grep -q "ELF"; then
+        return 0
+    fi
+    ! grep -qE "agy-wrapper|AGY_ACCOUNTS_DIR|Gestore Multi-Account" "$candidate" 2>/dev/null
+}
+
+# Ricerca del binario nativo agy-bin
+find_real_bin() {
+    local c
+    for c in \
+        "$REAL_HOME/.local/bin/agy-bin" \
+        "/usr/local/bin/agy-bin" \
+        "/usr/bin/agy-bin" \
+        "/root/.local/bin/agy-bin" \
+        "$AGY_REAL_DIR/bin/agy-bin"; do
+        if [ -x "$c" ] && [ ! -d "$c" ]; then
+            echo "$c"
+            return 0
+        fi
+    done
+
+    local path_bin
+    path_bin="$(command -v agy-bin 2>/dev/null || true)"
+    if [ -n "$path_bin" ] && [ -x "$path_bin" ]; then
+        echo "$path_bin"
+        return 0
+    fi
+
+    # Se agy in ~/.local/bin o nel PATH è l'eseguibile nativo (non il wrapper)
+    for c in "$REAL_HOME/.local/bin/agy" "/usr/local/bin/agy" "$(command -v agy 2>/dev/null || true)"; do
+        if is_native_agy "$c"; then
+            echo "$c"
+            return 0
+        fi
+    done
+    echo ""
+}
+
+# Validazione nome profilo (previene path traversal o caratteri non sicuri)
+validate_profile_name() {
+    local name="$1"
+    if [ -z "$name" ] || [ "$name" = "." ] || [ "$name" = ".." ] || [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo -e "${C_RED}Errore:${C_RESET} Nome profilo non valido: '$name' (usa solo lettere, numeri, '.', '_', '-')."
+        return 1
+    fi
+    return 0
+}
+
+REAL_BIN="$(find_real_bin)"
+WRAPPER_BIN="$REAL_HOME/.local/bin/agy"
+[ ! -x "$WRAPPER_BIN" ] && WRAPPER_BIN="/usr/local/bin/agy"
+
+# Colori per il terminale
+if [ -t 1 ]; then
+    IS_TTY=1
+    C_RESET='\033[0m'
+    C_BOLD='\033[1m'
+    C_GREEN='\033[32m'
+    C_BLUE='\033[34m'
+    C_CYAN='\033[36m'
+    C_YELLOW='\033[33m'
+    C_RED='\033[31m'
+    C_GRAY='\033[90m'
+else
+    IS_TTY=0
+    C_RESET=''
+    C_BOLD=''
+    C_GREEN=''
+    C_BLUE=''
+    C_CYAN=''
+    C_YELLOW=''
+    C_RED=''
+    C_GRAY=''
+fi
+
+# Inizializza cartelle base con permessi restrittivi per lo storage profili
+mkdir -p "$BASE_STORAGE_DIR" "$PROFILES_DIR" "$AGY_REAL_DIR/conversations" "$AGY_REAL_DIR/brain"
+chmod 700 "$BASE_STORAGE_DIR" "$PROFILES_DIR" 2>/dev/null || true
+
+# ------------------------------------------------------------------------------
+# Helper Python per parsing e gestione token JSON / JWT
+# ------------------------------------------------------------------------------
+parse_token_info() {
+    local token_file="$1"
+    python3 -c "
+import os, sys, json, base64, datetime
+
+token_path = sys.argv[1]
+if not os.path.exists(token_path) or os.path.getsize(token_path) == 0:
+    print(json.dumps({'error': 'Token assente o vuoto', 'email': 'N/D', 'expiry': '-', 'expired': True, 'has_refresh': False}))
+    sys.exit(0)
+
+try:
+    with open(token_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+except Exception as e:
+    print(json.dumps({'error': f'JSON non valido: {e}', 'email': 'N/D', 'expiry': '-', 'expired': True, 'has_refresh': False}))
+    sys.exit(0)
+
+email = 'sconosciuto'
+name = ''
+
+# 1. Nuove versioni Antigravity CLI salvano direttamente 'id_token_email' o 'email'
+direct_email = (data.get('id_token_email') or data.get('email') or '').strip()
+if direct_email and '@' in direct_email:
+    email = direct_email
+
+# 2. JWT id_token (formato storico)
+id_token = data.get('id_token', '')
+if id_token and '.' in id_token:
+    try:
+        parts = id_token.split('.')
+        if len(parts) >= 2:
+            b64 = parts[1] + '=' * ((4 - len(parts[1]) % 4) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(b64.encode()).decode('utf-8', errors='replace'))
+            if email == 'sconosciuto':
+                email = payload.get('email', 'sconosciuto').strip()
+            name = payload.get('name', '').strip()
+    except Exception:
+        pass
+
+# 3. Fallback con Google Userinfo API se l'email non è ancora nota ma abbiamo access_token
+if email == 'sconosciuto':
+    access_token = data.get('token', {}).get('access_token') if isinstance(data.get('token'), dict) else None
+    if access_token:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                'https://www.googleapis.com/oauth2/v2/userinfo',
+                headers={'Authorization': f'Bearer {access_token}'}
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                uinfo = json.loads(resp.read().decode('utf-8'))
+                email = uinfo.get('email', 'sconosciuto').strip()
+                if not name:
+                    name = uinfo.get('name', '').strip()
+        except Exception:
+            pass
+
+token_obj = data.get('token', {})
+expiry_str = token_obj.get('expiry', '')
+has_refresh = bool(token_obj.get('refresh_token'))
+
+expired = False
+expiry_human = 'sconosciuta'
+if expiry_str:
+    try:
+        exp_dt = datetime.datetime.fromisoformat(expiry_str)
+        now = datetime.datetime.now(exp_dt.tzinfo)
+        expired = now > exp_dt
+        expiry_human = exp_dt.strftime('%Y-%m-%d %H:%M:%S')
+    except Exception:
+        expiry_human = expiry_str[:19].replace('T', ' ')
+
+print(json.dumps({
+    'email': email,
+    'name': name,
+    'expiry': expiry_human,
+    'expired': expired,
+    'has_refresh': has_refresh,
+    'auth_method': data.get('auth_method', 'oauth')
+}))
+" "$token_file" 2>/dev/null || echo '{"error": "Errore lettura token", "email": "N/D", "expiry": "-", "expired": true, "has_refresh": false}'
+}
+
+# Estrae l'indirizzo email direttamente da un file token
+get_token_email() {
+    local token_file="$1"
+    if [ ! -f "$token_file" ] || [ ! -s "$token_file" ]; then
+        echo ""
+        return
+    fi
+    python3 -c "
+import sys, json, base64
+try:
+    with open(sys.argv[1], 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    # 1. Campi diretti (nuove versioni agy)
+    email = (data.get('id_token_email') or data.get('email') or '').strip()
+    if email and '@' in email:
+        print(email)
+        sys.exit(0)
+
+    # 2. JWT id_token (versioni precedenti)
+    id_token = data.get('id_token', '')
+    if id_token and '.' in id_token:
+        parts = id_token.split('.')
+        if len(parts) >= 2:
+            b64 = parts[1] + '=' * ((4 - len(parts[1]) % 4) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(b64.encode()).decode('utf-8', errors='replace'))
+            jwt_email = payload.get('email', '').strip()
+            if jwt_email and '@' in jwt_email:
+                print(jwt_email)
+                sys.exit(0)
+
+    # 3. Fallback Google Userinfo API via access_token
+    access_token = data.get('token', {}).get('access_token') if isinstance(data.get('token'), dict) else None
+    if access_token:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                'https://www.googleapis.com/oauth2/v2/userinfo',
+                headers={'Authorization': f'Bearer {access_token}'}
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                uinfo = json.loads(resp.read().decode('utf-8'))
+                u_email = uinfo.get('email', '').strip()
+                if u_email and '@' in u_email:
+                    print(u_email)
+                    sys.exit(0)
+        except Exception:
+            pass
+except Exception:
+    pass
+print('')
+" "$token_file" 2>/dev/null || echo ""
+}
+
+# Recupera l'email registrata di un profilo (da meta.json con fallback sicuro)
+get_profile_email() {
+    local prof_name="$1"
+    local meta_file="$PROFILES_DIR/$prof_name/meta.json"
+    local email=""
+    if [ -f "$meta_file" ]; then
+        email="$(python3 -c "import sys, json; print(json.load(open(sys.argv[1])).get('email', '').strip())" "$meta_file" 2>/dev/null || true)"
+    fi
+    if [ -z "$email" ]; then
+        local token_file="$PROFILES_DIR/$prof_name/token.json"
+        if [ -f "$token_file" ]; then
+            email="$(get_token_email "$token_file")"
+        fi
+    fi
+    echo "$email"
+}
+
+# ------------------------------------------------------------------------------
+# Configurazione Ambiente Unificato per Profilo
+# Condivide integralmente cronologia, conversazioni (/resume) e configurazioni
+# isolando ESCLUSIVAMENTE il token Google.
+# ------------------------------------------------------------------------------
+setup_unified_links() {
+    local name="$1"
+    local p_home="$PROFILES_DIR/$name/home"
+    local p_cli="$p_home/.gemini/antigravity-cli"
+    mkdir -p "$p_cli"
+
+    # Link configurazioni utente generiche
+    for item in .local .ssh .gitconfig .bashrc .profile .config; do
+        if [ -e "$REAL_HOME/$item" ] && [ ! -e "$p_home/$item" ]; then
+            ln -sf "$REAL_HOME/$item" "$p_home/$item" 2>/dev/null || true
+        fi
+    done
+
+    # Condividi configurazioni globali AGY (.gemini/config)
+    if [ -d "$REAL_HOME/.gemini/config" ] && [ ! -e "$p_home/.gemini/config" ]; then
+        mkdir -p "$p_home/.gemini"
+        ln -sf "$REAL_HOME/.gemini/config" "$p_home/.gemini/config" 2>/dev/null || true
+    fi
+
+    # Condividi TUTTI i file/cartelle condivise di AGY verso la home del profilo
+    # in modo che /resume, sessioni, memorie e cronologia siano UNIFICATE al 100%
+    for shared_item in \
+        conversations \
+        brain \
+        history.jsonl \
+        settings.json \
+        builtin \
+        bin \
+        cache \
+        knowledge \
+        conversation_summaries.db \
+        conversation_summaries.db-wal \
+        conversation_summaries.db-shm; do
+        
+        local src="$AGY_REAL_DIR/$shared_item"
+        local dst="$p_cli/$shared_item"
+        
+        # Se dst è una cartella o file reale (non symlink), rimuovilo prima di linkare
+        if [ -e "$src" ]; then
+            if [ -e "$dst" ] && [ ! -L "$dst" ]; then
+                # Se c'è una cartella/file reale, evita sovrascritture distruttive non necessarie
+                rm -rf "$dst" 2>/dev/null || true
+            fi
+            if [ ! -e "$dst" ]; then
+                ln -sf "$src" "$dst" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    # Il token Google è l'UNICA cosa specifica del profilo: copialo isolatamente
+    local prof_token="$PROFILES_DIR/$name/token.json"
+    local dst_token="$p_cli/antigravity-oauth-token"
+    if [ -f "$prof_token" ] && [ -s "$prof_token" ]; then
+        cp "$prof_token" "$dst_token"
+        chmod 600 "$dst_token"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Sincronizzazione Rigorosa e Anti-Corruzione dei Token
+# Aggiorna il token di un profilo SOLO se l'email sorgente corrisponde
+# tassativamente all'email salvata in meta.json.
+# ------------------------------------------------------------------------------
+safe_sync_token() {
+    local src_token="$1"
+    local target_profile="$2"
+
+    if [ ! -f "$src_token" ] || [ ! -s "$src_token" ] || [ -z "$target_profile" ]; then
+        return 1
+    fi
+
+    local target_dir="$PROFILES_DIR/$target_profile"
+    if [ ! -d "$target_dir" ]; then
+        return 1
+    fi
+
+    local expected_email
+    expected_email="$(get_profile_email "$target_profile")"
+    local src_email
+    src_email="$(get_token_email "$src_token")"
+
+    # Se una delle due email è sconosciuta o vuota, rifiuta l'aggiornamento
+    if [ -z "$expected_email" ] || [ -z "$src_email" ]; then
+        return 1
+    fi
+
+    # Se le email differiscono, BLOCCO DI SICUREZZA: non corrompere il profilo!
+    if [ "$expected_email" != "$src_email" ]; then
+        return 1
+    fi
+
+    # Stesso account Google: aggiornamento legittimo (rinnovo refresh token OAuth)
+    local target_token="$target_dir/token.json"
+    if [ "$src_token" != "$target_token" ] && ! cmp -s "$src_token" "$target_token"; then
+        cp "$src_token" "$target_token"
+        chmod 600 "$target_token"
+    fi
+
+    # Aggiorna anche la home isolata se presente e diversa dal file sorgente
+    local p_home_token="$target_dir/home/.gemini/antigravity-cli/antigravity-oauth-token"
+    if [ -d "$target_dir/home/.gemini/antigravity-cli" ] && [ "$src_token" != "$p_home_token" ] && ! cmp -s "$src_token" "$p_home_token"; then
+        cp "$src_token" "$p_home_token"
+        chmod 600 "$p_home_token"
+    fi
+    return 0
+}
+
+# Sincronizza il token attivo corrente al profilo attivo
+auto_sync_active() {
+    if [ -f "$ACTIVE_FILE" ] && [ -f "$AGY_REAL_TOKEN" ] && [ -s "$AGY_REAL_TOKEN" ]; then
+        local active_name
+        active_name="$(cat "$ACTIVE_FILE" 2>/dev/null || true)"
+        if [ -n "$active_name" ] && [ -d "$PROFILES_DIR/$active_name" ]; then
+            safe_sync_token "$AGY_REAL_TOKEN" "$active_name" || true
+        fi
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Riparazione e Unificazione Conversazioni
+# Esegue la migrazione automatica di eventuali database di conversazione
+# o cronologie rimasti isolati nelle home dei profili verso lo storage unificato.
+# ------------------------------------------------------------------------------
+repair_all_conversations() {
+    python3 - "$AGY_REAL_DIR" "$PROFILES_DIR" <<'PYEOF' 2>/dev/null || true
+import os
+import shutil
+import sqlite3
+import sys
+
+main_cli = sys.argv[1]
+profiles_dir = sys.argv[2]
+main_conv_dir = os.path.join(main_cli, "conversations")
+main_brain_dir = os.path.join(main_cli, "brain")
+main_db_path = os.path.join(main_cli, "conversation_summaries.db")
+
+os.makedirs(main_conv_dir, exist_ok=True)
+os.makedirs(main_brain_dir, exist_ok=True)
+
+main_con = None
+if os.path.isfile(main_db_path):
+    try:
+        main_con = sqlite3.connect(main_db_path)
+        main_cur = main_con.cursor()
+        main_cur.execute("PRAGMA table_info(conversation_summaries)")
+        columns = [row[1] for row in main_cur.fetchall()]
+        col_str = ", ".join([f"`{c}`" for c in columns])
+        placeholders = ", ".join(["?" for _ in columns])
+    except Exception:
+        main_con = None
+
+if os.path.isdir(profiles_dir):
+    for prof in os.listdir(profiles_dir):
+        iso_cli = os.path.join(profiles_dir, prof, "home", ".gemini", "antigravity-cli")
+        if not os.path.isdir(iso_cli):
+            continue
+
+        # 1. Unifica file .db conversazioni
+        iso_conv = os.path.join(iso_cli, "conversations")
+        if os.path.isdir(iso_conv) and not os.path.islink(iso_conv):
+            for f in os.listdir(iso_conv):
+                if f.endswith(".db"):
+                    src = os.path.join(iso_conv, f)
+                    dst = os.path.join(main_conv_dir, f)
+                    if not os.path.exists(dst):
+                        shutil.copy2(src, dst)
+                    for ext in ["-wal", "-shm"]:
+                        if os.path.exists(src + ext) and not os.path.exists(dst + ext):
+                            shutil.copy2(src + ext, dst + ext)
+
+        # 2. Unifica cartelle brain
+        iso_brain = os.path.join(iso_cli, "brain")
+        if os.path.isdir(iso_brain) and not os.path.islink(iso_brain):
+            for d in os.listdir(iso_brain):
+                src_b = os.path.join(iso_brain, d)
+                dst_b = os.path.join(main_brain_dir, d)
+                if os.path.isdir(src_b) and not os.path.exists(dst_b):
+                    shutil.copytree(src_b, dst_b)
+
+        # 3. Unifica record summaries nel database principale
+        iso_db = os.path.join(iso_cli, "conversation_summaries.db")
+        if os.path.isfile(iso_db) and not os.path.islink(iso_db) and main_con is not None:
+            try:
+                iso_con = sqlite3.connect(iso_db)
+                iso_cur = iso_con.cursor()
+                rows = iso_cur.execute("SELECT " + col_str + " FROM conversation_summaries").fetchall()
+                for r in rows:
+                    main_cur.execute(
+                        f"INSERT OR REPLACE INTO conversation_summaries ({col_str}) VALUES ({placeholders})",
+                        r,
+                    )
+                iso_con.close()
+            except Exception:
+                pass
+
+if main_con is not None:
+    main_con.commit()
+    main_con.close()
+PYEOF
+
+    # Ricrea i link unificati per tutti i profili esistenti
+    if [ -d "$PROFILES_DIR" ]; then
+        local p_dir p_name
+        for p_dir in "$PROFILES_DIR"/*; do
+            if [ -d "$p_dir" ]; then
+                p_name="$(basename "$p_dir")"
+                setup_unified_links "$p_name"
+            fi
+        done
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Helper Python condiviso per verifica live via ACP (token refresh + piano AI)
+# ------------------------------------------------------------------------------
+run_account_probe() {
+    local mode="$1"
+    local offline="${2:-0}"
+    python3 - "$mode" "$offline" "${REAL_BIN:-}" "$PROFILES_DIR" "$ACTIVE_FILE" "$AGY_REAL_TOKEN" "$IS_TTY" <<'PYEOF'
+import base64
+import datetime
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+MODE = sys.argv[1]
+OFFLINE = sys.argv[2] == "1"
+REAL_BIN = sys.argv[3]
+PROFILES_DIR = sys.argv[4]
+ACTIVE_FILE = sys.argv[5]
+AGY_REAL_TOKEN = sys.argv[6]
+USE_COLOR = sys.argv[7] == "1"
+
+COLORS = {
+    "reset": "\033[0m" if USE_COLOR else "",
+    "bold": "\033[1m" if USE_COLOR else "",
+    "green": "\033[32m" if USE_COLOR else "",
+    "cyan": "\033[36m" if USE_COLOR else "",
+    "yellow": "\033[33m" if USE_COLOR else "",
+    "red": "\033[31m" if USE_COLOR else "",
+    "gray": "\033[90m" if USE_COLOR else "",
+}
+
+
+def c(text, *styles):
+    if not USE_COLOR or not styles:
+        return text
+    prefix = "".join(COLORS[s] for s in styles if s in COLORS)
+    return f"{prefix}{text}{COLORS['reset']}"
+
+
+def read_json_safe(path):
+    if not path or not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def atomic_write_bytes(path, raw_bytes, mode=0o600):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def write_json_atomic(path, obj, mode=0o644):
+    raw = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write_bytes(path, raw, mode=mode)
+
+
+def extract_email(data, allow_network=False):
+    if not isinstance(data, dict):
+        return "sconosciuto"
+    direct = (data.get("id_token_email") or data.get("email") or "").strip()
+    if direct and "@" in direct:
+        return direct
+
+    id_token = data.get("id_token", "")
+    if id_token and "." in id_token:
+        try:
+            parts = id_token.split(".")
+            if len(parts) >= 2:
+                b64 = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(b64.encode()).decode("utf-8", errors="replace"))
+                jwt_email = (payload.get("email") or "").strip()
+                if jwt_email and "@" in jwt_email:
+                    return jwt_email
+        except Exception:
+            pass
+
+    if allow_network:
+        tok = data.get("token")
+        access_token = tok.get("access_token") if isinstance(tok, dict) else None
+        if access_token:
+            try:
+                req = urllib.request.Request(
+                    "https://www.googleapis.com/oauth2/v2/userinfo",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    uinfo = json.loads(resp.read().decode("utf-8"))
+                    u_email = (uinfo.get("email") or "").strip()
+                    if u_email and "@" in u_email:
+                        return u_email
+            except Exception:
+                pass
+
+    return "sconosciuto"
+
+
+def parse_expiry(expiry_str):
+    if not expiry_str:
+        return False, "sconosciuta"
+    norm = expiry_str.strip()
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        exp_dt = datetime.datetime.fromisoformat(norm)
+        now = datetime.datetime.now(exp_dt.tzinfo)
+        return now > exp_dt, exp_dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return False, expiry_str[:19].replace("T", " ")
+
+
+def is_free_tier(tier_id, tier_name):
+    tid = (tier_id or "").strip().lower()
+    tname = (tier_name or "").strip().lower()
+    if tid in ("free-tier", "standard-tier", "legacy-tier"):
+        return True
+    return ("starter" in tname) or ("free" in tname)
+
+
+def short_tier_name(tier_name):
+    if not tier_name:
+        return ""
+    for prefix in ("Google AI ", "Google "):
+        if tier_name.startswith(prefix):
+            return tier_name[len(prefix):]
+    return tier_name
+
+
+def sync_refreshed_bytes(refreshed_bytes, guard_email, targets):
+    if not refreshed_bytes:
+        return False
+    try:
+        refreshed_data = json.loads(refreshed_bytes.decode("utf-8"))
+    except Exception:
+        return False
+
+    refreshed_email = extract_email(refreshed_data, allow_network=False)
+    if refreshed_email == "sconosciuto":
+        refreshed_email = ""
+
+    # Protezione anti-corruzione: rifiuta se l'email non coincide con il profilo atteso
+    if guard_email:
+        if not refreshed_email or refreshed_email != guard_email:
+            return False
+    elif not refreshed_email:
+        return False
+
+    for target_path, must_exist_dir, target_guard_email in targets:
+        if must_exist_dir and not os.path.isdir(os.path.dirname(target_path)):
+            continue
+        if target_guard_email and target_guard_email != refreshed_email:
+            continue
+        try:
+            existing = open(target_path, "rb").read() if os.path.isfile(target_path) else b""
+        except Exception:
+            existing = b""
+        if existing != refreshed_bytes:
+            atomic_write_bytes(target_path, refreshed_bytes, mode=0o600)
+    return True
+
+
+def probe_acp_token(token_path, real_bin, timeout=12.0):
+    if not real_bin or not os.path.isfile(real_bin) or not os.access(real_bin, os.X_OK):
+        return {"status": "offline", "reason": "no_bin"}
+
+    tmp_h = tempfile.mkdtemp(prefix="agya_probe_")
+    proc = None
+    try:
+        cli_dir = os.path.join(tmp_h, ".gemini", "antigravity-cli")
+        os.makedirs(cli_dir, exist_ok=True)
+        probe_tok_path = os.path.join(cli_dir, "antigravity-oauth-token")
+        with open(token_path, "rb") as src:
+            orig_bytes = src.read()
+        atomic_write_bytes(probe_tok_path, orig_bytes, mode=0o600)
+
+        env = os.environ.copy()
+        env["HOME"] = tmp_h
+        env["XDG_CONFIG_HOME"] = os.path.join(tmp_h, ".config")
+        env["XDG_CACHE_HOME"] = os.path.join(tmp_h, ".cache")
+        env["AGY_CLI_HIDE_ACCOUNT_INFO"] = "1"
+
+        proc = subprocess.Popen(
+            [real_bin, "acp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+        )
+
+        reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"_meta": {"antigravity": {"tier": True}}},
+                    "clientInfo": {"name": "agya", "version": "1.0"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {"cwd": tmp_h, "mcpServers": []},
+            },
+        ]
+        for req in reqs:
+            proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+
+        resp2 = None
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.05, min(0.25, deadline - time.monotonic()))
+            rlist, _, _ = select.select([proc.stdout], [], [], remaining)
+            if not rlist:
+                if proc.poll() is not None:
+                    break
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("id") == 2:
+                resp2 = msg
+                break
+
+        if resp2 is None:
+            return {"status": "offline", "reason": "timeout"}
+
+        if "error" in resp2:
+            err = resp2.get("error") or {}
+            msg_text = str(err.get("message") or "")
+            if err.get("code") == -32000 or "auth" in msg_text.lower():
+                return {"status": "auth_failed", "reason": msg_text}
+            return {"status": "offline", "reason": msg_text}
+
+        result = resp2.get("result") or {}
+        sid = result.get("sessionId")
+        if sid:
+            try:
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/close",
+                    "params": {"sessionId": sid},
+                }) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+        tier = (result.get("_meta") or {}).get("antigravity", {}).get("tier") or {}
+        refreshed_bytes = None
+        if os.path.isfile(probe_tok_path):
+            with open(probe_tok_path, "rb") as f:
+                new_bytes = f.read()
+            if new_bytes and new_bytes != orig_bytes:
+                refreshed_bytes = new_bytes
+
+        return {
+            "status": "ok",
+            "tier_id": (tier.get("id") or "").strip(),
+            "tier_name": (tier.get("name") or "").strip(),
+            "refreshed_bytes": refreshed_bytes,
+        }
+    except Exception as exc:
+        return {"status": "offline", "reason": str(exc)}
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        shutil.rmtree(tmp_h, ignore_errors=True)
+
+
+def format_subscription(tier_id, tier_name, last_paid_name, acp_status, token_state, cached=False):
+    if token_state in ("missing", "invalid", "mismatch"):
+        return "-", "gray"
+
+    if acp_status == "auth_failed":
+        if tier_name:
+            short = short_tier_name(tier_name)
+            return f"Non verif. (era {short})", "red"
+        return "Non verificabile", "red"
+
+    if acp_status == "ok":
+        if is_free_tier(tier_id, tier_name):
+            if last_paid_name:
+                return f"Scaduto -> Free (ex {short_tier_name(last_paid_name)})", "yellow"
+            return "Free (Nessun abb. attivo)", "yellow"
+        if tier_name:
+            return f"{tier_name} (Attivo)", "cyan"
+        if tier_id:
+            return f"{tier_id} (Attivo)", "cyan"
+        return "Sconosciuto", "gray"
+
+    # Modalità offline / fallback cache
+    if tier_name or tier_id:
+        if is_free_tier(tier_id, tier_name):
+            return "Free (cache)", "gray"
+        label = tier_name or tier_id
+        return f"{label} (cache)", "gray"
+    return "Non verificato", "gray"
+
+
+def update_profile_meta(meta_path, prof_name, email, meta_dict, probe_res):
+    updated = dict(meta_dict or {})
+    if prof_name and not updated.get("name"):
+        updated["name"] = prof_name
+    if email and email != "sconosciuto" and not updated.get("email"):
+        updated["email"] = email
+
+    now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    changed = False
+
+    if probe_res["status"] == "ok":
+        tid = probe_res.get("tier_id", "")
+        tname = probe_res.get("tier_name", "")
+        updated["tier_id"] = tid
+        updated["tier_name"] = tname
+        updated["tier_checked_at"] = now_iso
+        updated["auth_status"] = "ok"
+        if (tid or tname) and not is_free_tier(tid, tname):
+            updated["last_paid_tier_id"] = tid
+            updated["last_paid_tier_name"] = tname
+        changed = True
+    elif probe_res["status"] == "auth_failed":
+        updated["auth_status"] = "expired"
+        updated["auth_checked_at"] = now_iso
+        changed = True
+
+    if changed and meta_path:
+        try:
+            write_json_atomic(meta_path, updated, mode=0o644)
+        except Exception:
+            pass
+    return updated
+
+
+def inspect_profile(name, active_name):
+    p_dir = os.path.join(PROFILES_DIR, name)
+    t_file = os.path.join(p_dir, "token.json")
+    m_file = os.path.join(p_dir, "meta.json")
+    meta = read_json_safe(m_file) or {}
+    meta_email = (meta.get("email") or "").strip()
+
+    info = {
+        "name": name,
+        "is_active": name == active_name,
+        "meta": meta,
+        "meta_file": m_file,
+        "token_file": t_file,
+        "meta_email": meta_email,
+        "email": meta_email or "(nessun token)",
+        "expiry": "-",
+        "expired": False,
+        "has_refresh": False,
+        "token_state": "missing",
+        "probe": {"status": "offline"},
+    }
+
+    if not os.path.isfile(t_file) or os.path.getsize(t_file) == 0:
+        return info
+
+    tok_data = read_json_safe(t_file)
+    if tok_data is None:
+        info["token_state"] = "invalid"
+        info["email"] = meta_email or "N/D"
+        return info
+
+    tok_email = extract_email(tok_data, allow_network=False)
+    info["email"] = tok_email if tok_email != "sconosciuto" else (meta_email or "sconosciuto")
+    tok_obj = tok_data.get("token") if isinstance(tok_data.get("token"), dict) else {}
+    expired, expiry_human = parse_expiry(tok_obj.get("expiry", ""))
+    info["expired"] = expired
+    info["expiry"] = expiry_human
+    info["has_refresh"] = bool(tok_obj.get("refresh_token"))
+
+    if meta_email and tok_email != "sconosciuto" and meta_email != tok_email:
+        info["token_state"] = "mismatch"
+        return info
+
+    info["token_state"] = "ready"
+    return info
+
+
+def run_list():
+    active_name = ""
+    if os.path.isfile(ACTIVE_FILE):
+        try:
+            active_name = open(ACTIVE_FILE, "r", encoding="utf-8").read().strip()
+        except Exception:
+            pass
+
+    names = []
+    if os.path.isdir(PROFILES_DIR):
+        names = sorted(
+            d for d in os.listdir(PROFILES_DIR)
+            if os.path.isdir(os.path.join(PROFILES_DIR, d))
+        )
+
+    if not names:
+        print(c("Nessun profilo account configurato.", "yellow"))
+        tok_data = read_json_safe(AGY_REAL_TOKEN)
+        if tok_data is not None:
+            email = extract_email(tok_data, allow_network=not OFFLINE)
+            print(f"Sessione Google rilevata per: {c(email, 'green')}")
+            print(f"Salvala come profilo eseguendo: {c('agya save predefinito', 'bold')}")
+        else:
+            print(f"Per aggiungere un account Google: {c('agya add <nome>', 'bold')}")
+        return 0
+
+    records = [inspect_profile(n, active_name) for n in names]
+
+    if not OFFLINE and REAL_BIN:
+        to_probe = [r for r in records if r["token_state"] == "ready"]
+        if to_probe:
+            with ThreadPoolExecutor(max_workers=min(6, len(to_probe))) as ex:
+                futures = {ex.submit(probe_acp_token, r["token_file"], REAL_BIN): r for r in to_probe}
+                for fut, rec in futures.items():
+                    rec["probe"] = fut.result()
+
+        real_tok_data = read_json_safe(AGY_REAL_TOKEN)
+        real_tok_email = extract_email(real_tok_data, allow_network=False) if real_tok_data else ""
+        if real_tok_email == "sconosciuto":
+            real_tok_email = ""
+
+        for rec in records:
+            if rec["token_state"] != "ready":
+                continue
+            pr = rec["probe"]
+            if pr["status"] == "ok" and pr.get("refreshed_bytes"):
+                guard_email = rec["meta_email"] or (rec["email"] if "@" in rec["email"] else "")
+                p_home_tok = os.path.join(
+                    PROFILES_DIR, rec["name"], "home", ".gemini", "antigravity-cli", "antigravity-oauth-token"
+                )
+                targets = [
+                    (rec["token_file"], False, guard_email),
+                    (p_home_tok, True, guard_email),
+                ]
+                if rec["is_active"]:
+                    targets.append((AGY_REAL_TOKEN, False, real_tok_email or guard_email))
+                if sync_refreshed_bytes(pr["refreshed_bytes"], guard_email, targets):
+                    new_data = read_json_safe(rec["token_file"])
+                    if new_data:
+                        tok_obj = new_data.get("token") if isinstance(new_data.get("token"), dict) else {}
+                        exp_flag, exp_hum = parse_expiry(tok_obj.get("expiry", ""))
+                        rec["expired"] = exp_flag
+                        rec["expiry"] = exp_hum
+                        rec["has_refresh"] = bool(tok_obj.get("refresh_token"))
+            rec["meta"] = update_profile_meta(
+                rec["meta_file"],
+                rec["name"],
+                rec["email"],
+                rec["meta"],
+                pr,
+            )
+
+    rows = []
+    needs_login = []
+    for rec in records:
+        ts = rec["token_state"]
+        pr = rec["probe"]
+        if ts == "missing":
+            tok_txt, tok_col = "Richiede login", "yellow"
+            needs_login.append(rec["name"])
+        elif ts == "invalid":
+            tok_txt, tok_col = "Token invalido", "red"
+            needs_login.append(rec["name"])
+        elif ts == "mismatch":
+            tok_txt, tok_col = "Mismatch!", "red"
+        elif pr["status"] == "ok":
+            tok_txt, tok_col = "Attivo", "green"
+        elif pr["status"] == "auth_failed":
+            tok_txt, tok_col = "Scaduto (login)", "red"
+            needs_login.append(rec["name"])
+        else:
+            if not rec["expired"]:
+                tok_txt, tok_col = "Attivo", "green"
+            elif rec["has_refresh"]:
+                tok_txt, tok_col = "Rinnovabile", "yellow"
+            else:
+                tok_txt, tok_col = "Scaduto", "red"
+                needs_login.append(rec["name"])
+
+        meta = rec["meta"]
+        if pr["status"] == "ok":
+            tid = pr.get("tier_id", "")
+            tname = pr.get("tier_name", "")
+        else:
+            tid = meta.get("tier_id", "")
+            tname = meta.get("tier_name", "")
+
+        sub_txt, sub_col = format_subscription(
+            tid,
+            tname,
+            meta.get("last_paid_tier_name", ""),
+            pr["status"],
+            ts,
+            cached=(pr["status"] != "ok"),
+        )
+
+        rows.append({
+            "star": "*" if rec["is_active"] else "",
+            "name": rec["name"],
+            "email": rec["email"],
+            "expiry": rec["expiry"],
+            "tok_txt": tok_txt,
+            "tok_col": tok_col,
+            "sub_txt": sub_txt,
+            "sub_col": sub_col,
+            "is_active": rec["is_active"],
+        })
+
+    w_name = max(16, max(len(r["name"]) for r in rows) + 1)
+    w_email = max(28, max(len(r["email"]) for r in rows) + 1)
+    w_exp = max(20, max(len(r["expiry"]) for r in rows) + 1)
+    w_tok = max(16, max(len(r["tok_txt"]) for r in rows) + 1)
+    w_sub = max(25, max(len(r["sub_txt"]) for r in rows))
+
+    print(c("Profili Google Account configurati per AGY:", "bold") + "\n")
+    print(f"{'':3} {'PROFILO':<{w_name}} {'EMAIL GOOGLE':<{w_email}} {'SCADENZA TOKEN':<{w_exp}} {'STATO TOKEN':<{w_tok}} {'ABBONAMENTO AI':<{w_sub}}")
+    print(f"{'---':3} {'-'*w_name} {'-'*w_email} {'-'*w_exp} {'-'*w_tok} {'-'*w_sub}")
+
+    for r in rows:
+        star_p = f"{r['star']:<3}"
+        name_p = f"{r['name']:<{w_name}}"
+        email_p = f"{r['email']:<{w_email}}"
+        exp_p = f"{r['expiry']:<{w_exp}}"
+        tok_p = f"{r['tok_txt']:<{w_tok}}"
+        sub_p = f"{r['sub_txt']:<{w_sub}}"
+
+        if r["is_active"]:
+            star_p = c(star_p, "green", "bold")
+            name_p = c(name_p, "green")
+            email_p = c(email_p, "green")
+        elif r["tok_col"] == "red":
+            name_p = c(name_p, "red")
+
+        print(f"{star_p} {name_p} {email_p} {exp_p} {c(tok_p, r['tok_col'])} {c(sub_p, r['sub_col'])}")
+
+    print("")
+    print(c("Legenda: * = Account attivo per 'agy' | Cambia con 'agys <nome>' | Modalità cache: 'agya list --offline'", "gray"))
+    if needs_login:
+        uniq = ", ".join(dict.fromkeys(needs_login))
+        print(c(f"Suggerimento: Ri-autentica i profili scaduti o senza token con 'agya login <nome>' ({uniq})", "yellow"))
+    return 0
+
+
+def run_whoami():
+    active_name = "<nessuno>"
+    if os.path.isfile(ACTIVE_FILE):
+        try:
+            val = open(ACTIVE_FILE, "r", encoding="utf-8").read().strip()
+            if val:
+                active_name = val
+        except Exception:
+            pass
+
+    print(c("=== Account Google Attivo per AGY ===", "bold"))
+    print(f"Profilo predefinito : {c(active_name, 'cyan', 'bold')}")
+
+    tok_data = read_json_safe(AGY_REAL_TOKEN)
+    if tok_data is not None:
+        email = extract_email(tok_data, allow_network=not OFFLINE)
+        tok_obj = tok_data.get("token") if isinstance(tok_data.get("token"), dict) else {}
+        is_exp, exp_human = parse_expiry(tok_obj.get("expiry", ""))
+        has_ref = bool(tok_obj.get("refresh_token"))
+
+        probe_res = {"status": "offline"}
+        if not OFFLINE and REAL_BIN:
+            probe_res = probe_acp_token(AGY_REAL_TOKEN, REAL_BIN)
+            if probe_res["status"] == "ok" and probe_res.get("refreshed_bytes"):
+                guard = email if "@" in email else ""
+                targets = [(AGY_REAL_TOKEN, False, guard)]
+                if active_name != "<nessuno>":
+                    prof_dir = os.path.join(PROFILES_DIR, active_name)
+                    prof_meta = read_json_safe(os.path.join(prof_dir, "meta.json")) or {}
+                    prof_email = (prof_meta.get("email") or "").strip()
+                    if prof_email and prof_email == guard:
+                        targets.append((os.path.join(prof_dir, "token.json"), False, prof_email))
+                        targets.append((
+                            os.path.join(prof_dir, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+                            True,
+                            prof_email,
+                        ))
+                if sync_refreshed_bytes(probe_res["refreshed_bytes"], guard, targets):
+                    refreshed = read_json_safe(AGY_REAL_TOKEN)
+                    if refreshed:
+                        tok_obj = refreshed.get("token") if isinstance(refreshed.get("token"), dict) else {}
+                        is_exp, exp_human = parse_expiry(tok_obj.get("expiry", ""))
+                        has_ref = bool(tok_obj.get("refresh_token"))
+
+        meta = {}
+        meta_path = None
+        if active_name != "<nessuno>":
+            meta_path = os.path.join(PROFILES_DIR, active_name, "meta.json")
+            meta = read_json_safe(meta_path) or {}
+            if meta.get("email", "").strip() == email:
+                meta = update_profile_meta(meta_path, active_name, email, meta, probe_res)
+
+        print(f"Email Google        : {c(email, 'green', 'bold')}")
+        print(f"Scadenza Token      : {exp_human}")
+        if probe_res["status"] == "ok":
+            print(f"Stato Autenticazione: {c('Valido e operativo', 'green')}")
+        elif probe_res["status"] == "auth_failed":
+            print(f"Stato Autenticazione: {c('Scaduto (necessario nuovo login)', 'red')}")
+        elif is_exp:
+            if has_ref:
+                print(f"Stato Autenticazione: {c('Token temporaneo scaduto, ma rinnovabile via refresh token', 'yellow')}")
+            else:
+                print(f"Stato Autenticazione: {c('Scaduto (necessario nuovo login)', 'red')}")
+        else:
+            print(f"Stato Autenticazione: {c('Valido e operativo', 'green')}")
+
+        tid = probe_res.get("tier_id", "") if probe_res["status"] == "ok" else meta.get("tier_id", "")
+        tname = probe_res.get("tier_name", "") if probe_res["status"] == "ok" else meta.get("tier_name", "")
+        sub_txt, sub_col = format_subscription(
+            tid,
+            tname,
+            meta.get("last_paid_tier_name", ""),
+            probe_res["status"],
+            "ready",
+            cached=(probe_res["status"] != "ok"),
+        )
+        print(f"Abbonamento AI      : {c(sub_txt, sub_col)}")
+
+        if active_name != "<nessuno>":
+            expected_email = (meta.get("email") or "").strip()
+            if expected_email and email != "sconosciuto" and expected_email != email:
+                print("")
+                print(f"{c('AVVISO:', 'yellow', 'bold')} Il token in ~/.gemini appartiene a '{email}', mentre il profilo '{active_name}' è configurato per '{expected_email}'.")
+                print(f"Per sincronizzare o reimpostare: '{c(f'agys {active_name}', 'bold')}' o '{c(f'agya login {active_name}', 'bold')}'")
+    else:
+        print(f"Email Google        : {c('Nessun token presente in ~/.gemini/antigravity-cli/', 'yellow')}")
+        print(f"Suggerimento        : Usa '{c('agya login <nome>', 'bold')}' per autenticarti.")
+    return 0
+
+
+if MODE == "list":
+    sys.exit(run_list())
+elif MODE == "whoami":
+    sys.exit(run_whoami())
+PYEOF
+}
+
+# ------------------------------------------------------------------------------
+# Comando: whoami / current / status
+# ------------------------------------------------------------------------------
+cmd_whoami() {
+    local offline=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --offline|--cached|--no-refresh|-n)
+                offline=1
+                shift
+                ;;
+            *)
+                echo -e "${C_RED}Opzione sconosciuta per whoami:${C_RESET} '$1'"
+                return 1
+                ;;
+        esac
+    done
+
+    auto_sync_active
+    run_account_probe "whoami" "$offline"
+
+    # Statistiche conversazioni unificate
+    local conv_count=0
+    if [ -d "$AGY_REAL_DIR/conversations" ]; then
+        conv_count="$(find "$AGY_REAL_DIR/conversations" -name "*.db" 2>/dev/null | wc -l)"
+    fi
+    echo -e "Sessioni condivise  : ${C_BOLD}${conv_count}${C_RESET} conversazioni disponibili (accessibili con ${C_CYAN}/resume${C_RESET} o ${C_CYAN}--resume=<id>${C_RESET})"
+}
+
+# ------------------------------------------------------------------------------
+# Comando: list / ls
+# ------------------------------------------------------------------------------
+cmd_list() {
+    local offline=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --offline|--cached|--no-refresh|-n)
+                offline=1
+                shift
+                ;;
+            *)
+                echo -e "${C_RED}Opzione sconosciuta per list:${C_RESET} '$1'"
+                echo -e "Uso: ${C_BOLD}agya list [--offline]${C_RESET}"
+                return 1
+                ;;
+        esac
+    done
+
+    auto_sync_active
+    run_account_probe "list" "$offline"
+}
+
+# Helper per scrivere meta.json in sicurezza
+write_profile_meta() {
+    local meta_file="$1"
+    local prof_name="$2"
+    local email="$3"
+    local ts_key="$4"
+    python3 - "$meta_file" "$prof_name" "$email" "$ts_key" <<'PYEOF'
+import datetime, json, os, sys, tempfile
+
+meta_file, prof_name, email, ts_key = sys.argv[1:5]
+data = {
+    "name": prof_name,
+    "email": email,
+    ts_key: datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+}
+parent = os.path.dirname(meta_file)
+os.makedirs(parent, exist_ok=True)
+fd, tmp_p = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(tmp_p, 0o644)
+    os.replace(tmp_p, meta_file)
+except Exception:
+    if os.path.exists(tmp_p):
+        os.unlink(tmp_p)
+    raise
+PYEOF
+}
+
+# ------------------------------------------------------------------------------
+# Comando: save / import <nome>
+# Salva l'account attualmente connesso come profilo
+# ------------------------------------------------------------------------------
+cmd_save() {
+    local name="${1:-}"
+    if [ -z "$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica un nome per il profilo (es. 'personale', 'lavoro', 'dev')."
+        echo -e "Uso: ${C_BOLD}agya save <nome>${C_RESET}"
+        return 1
+    fi
+    validate_profile_name "$name" || return 1
+
+    if [ ! -f "$AGY_REAL_TOKEN" ] || [ ! -s "$AGY_REAL_TOKEN" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Nessun token trovato in $AGY_REAL_TOKEN."
+        echo -e "Esegui prima il login con '${C_BOLD}agya login $name${C_RESET}'."
+        return 1
+    fi
+
+    local info
+    info="$(parse_token_info "$AGY_REAL_TOKEN")"
+    local email
+    email="$(echo "$info" | python3 -c "import sys, json; print(json.load(sys.stdin).get('email', 'sconosciuto'))")"
+
+    if [ "$email" = "sconosciuto" ] || [ -z "$email" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Impossibile verificare l'email Google del token corrente."
+        return 1
+    fi
+
+    mkdir -p "$PROFILES_DIR/$name"
+    chmod 700 "$PROFILES_DIR/$name"
+    cp "$AGY_REAL_TOKEN" "$PROFILES_DIR/$name/token.json"
+    chmod 600 "$PROFILES_DIR/$name/token.json"
+
+    write_profile_meta "$PROFILES_DIR/$name/meta.json" "$name" "$email" "saved_at"
+
+    setup_unified_links "$name"
+    echo "$name" > "$ACTIVE_FILE"
+
+    echo -e "${C_GREEN}✓ Sessione corrente salvata come profilo '${C_BOLD}$name${C_RESET}${C_GREEN}'!${C_RESET}"
+    echo -e "  Account Google : ${C_BOLD}$email${C_RESET}"
+    echo -e "  Profilo attivo : ${C_BOLD}$name${C_RESET}"
+}
+
+# ------------------------------------------------------------------------------
+# Comando: switch / use <nome>  (alias rapido: agys <nome>)
+# Cambia l'account Google attivo in modo permanente per tutti i comandi agy
+# ------------------------------------------------------------------------------
+cmd_switch() {
+    local target_name="${1:-}"
+    if [ -z "$target_name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica il nome del profilo verso cui passare."
+        echo -e "Profili disponibili:"
+        cmd_list --offline
+        return 1
+    fi
+    if [ "$target_name" = "--help" ] || [ "$target_name" = "-h" ]; then
+        cmd_help
+        return 0
+    fi
+    validate_profile_name "$target_name" || return 1
+
+    if [ ! -d "$PROFILES_DIR/$target_name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$target_name' non trovato."
+        echo -e "Profili disponibili:"
+        cmd_list --offline
+        return 1
+    fi
+
+    local prof_token="$PROFILES_DIR/$target_name/token.json"
+    if [ ! -f "$prof_token" ] || [ ! -s "$prof_token" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Il profilo '$target_name' non possiede credenziali valide."
+        echo -e "Esegui prima l'accesso con: '${C_BOLD}agya login $target_name${C_RESET}'"
+        return 1
+    fi
+
+    # 1. Sincronizza in sicurezza il token attuale prima di sovrascrivere
+    auto_sync_active
+
+    # 2. Copia il token del profilo di destinazione nel percorso globale
+    mkdir -p "$AGY_REAL_DIR"
+    cp "$prof_token" "$AGY_REAL_TOKEN"
+    chmod 600 "$AGY_REAL_TOKEN"
+    echo "$target_name" > "$ACTIVE_FILE"
+
+    # 3. Assicura l'integrità dei collegamenti unificati
+    setup_unified_links "$target_name"
+
+    local email
+    email="$(get_token_email "$AGY_REAL_TOKEN")"
+    [ -z "$email" ] && email="$(get_profile_email "$target_name")"
+
+    echo -e "${C_GREEN}✓ Passato all'account '${C_BOLD}$target_name${C_RESET}${C_GREEN}' con successo!${C_RESET}"
+    echo -e "  Email Google attiva : ${C_CYAN}${C_BOLD}${email}${C_RESET}"
+    echo -e "  Tutti i comandi '${C_BOLD}agy${C_RESET}' useranno ora questo account."
+    echo -e "  Tutte le sessioni (${C_CYAN}/resume${C_RESET}) sono condivise e accessibili."
+}
+
+# ------------------------------------------------------------------------------
+# Comando: add / login / new <nome>
+# Registra o ri-autentica un account Google tramite browser
+# ------------------------------------------------------------------------------
+cmd_add() {
+    local name="${1:-}"
+    if [ -z "$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica un nome per il profilo account."
+        echo -e "Uso: ${C_BOLD}agya login <nome>${C_RESET} (es. agya login lavoro)"
+        return 1
+    fi
+    validate_profile_name "$name" || return 1
+
+    if [ -z "$REAL_BIN" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Binario nativo 'agy-bin' non trovato. Esegui prima 'agya install'."
+        return 1
+    fi
+
+    if [ -d "$PROFILES_DIR/$name" ] && [ -f "$PROFILES_DIR/$name/token.json" ]; then
+        local curr_email
+        curr_email="$(get_profile_email "$name")"
+        echo -e "${C_YELLOW}Attenzione:${C_RESET} Il profilo '$name' esiste già (${curr_email:-nessuna email})."
+        read -r -p "Vuoi rifare il login e sovrascrivere le credenziali di questo profilo? [s/N] " confirm
+        if [[ ! "$confirm" =~ ^[sSyY]$ ]]; then
+            echo "Operazione annullata."
+            return 0
+        fi
+        rm -f "$PROFILES_DIR/$name/token.json"
+    fi
+
+    # Assicuriamoci che l'account corrente sia salvato prima di procedere
+    auto_sync_active
+
+    echo -e "\n${C_BOLD}=== Autenticazione Google Account: '$name' ===${C_RESET}"
+
+    local login_workspace
+    login_workspace="$(mktemp -d -t agy_login.XXXXXX)"
+    chmod 700 "$login_workspace"
+    mkdir -p "$login_workspace/.gemini/antigravity-cli"
+    trap 'rm -rf "$login_workspace"' EXIT INT TERM
+
+    echo -e "${C_CYAN}${C_BOLD}IMPORTANTE:${C_RESET}"
+    echo -e "1. Apri l'URL di autenticazione Google nel tuo browser."
+    echo -e "2. ${C_YELLOW}${C_BOLD}Assicurati di selezionare l'account Google desiderato (${name})${C_RESET}."
+    echo -e "   (Se hai altri account Google attivi nel browser, usa una finestra in incognito)."
+    echo -e "3. Autorizza l'applicazione e incolla il codice se richiesto.\n"
+
+    # Esegui il binario nativo nell'ambiente isolato temporaneo
+    HOME="$login_workspace" "$REAL_BIN" || true
+
+    local token_result="$login_workspace/.gemini/antigravity-cli/antigravity-oauth-token"
+    if [ -f "$token_result" ] && [ -s "$token_result" ]; then
+        local new_email
+        new_email="$(get_token_email "$token_result")"
+
+        if [ -z "$new_email" ] || [ "$new_email" = "sconosciuto" ]; then
+            echo -e "\n${C_RED}✗ Impossibile estrarre un'email Google valida dal token ottenuto.${C_RESET}"
+            rm -rf "$login_workspace"
+            trap - EXIT INT TERM
+            return 1
+        fi
+
+        mkdir -p "$PROFILES_DIR/$name"
+        chmod 700 "$PROFILES_DIR/$name"
+        cp "$token_result" "$PROFILES_DIR/$name/token.json"
+        chmod 600 "$PROFILES_DIR/$name/token.json"
+
+        write_profile_meta "$PROFILES_DIR/$name/meta.json" "$name" "$new_email" "configured_at"
+
+        setup_unified_links "$name"
+        rm -rf "$login_workspace"
+        trap - EXIT INT TERM
+
+        echo -e "\n${C_GREEN}✓ Profilo '$name' configurato con successo!${C_RESET}"
+        echo -e "  Email registrata: ${C_BOLD}${new_email}${C_RESET}"
+
+        read -r -p "Vuoi attivare '$name' come account predefinito adesso? [S/n] " activate_now
+        if [[ "$activate_now" =~ ^[sSyY]?$ ]]; then
+            cmd_switch "$name"
+        else
+            echo -e "Puoi passare a questo account in qualsiasi momento con: ${C_BOLD}agys $name${C_RESET}"
+        fi
+    else
+        rm -rf "$login_workspace"
+        trap - EXIT INT TERM
+        echo -e "\n${C_RED}✗ Autenticazione non completata o token non ricevuto.${C_RESET}"
+        return 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Comando: run / exec <nome> [--] [args...] (alias rapido: agyas <nome>)
+# Esegue agy al volo con uno specifico account SENZA toccare l'account globale
+# Supporta trasparente --resume=<id> o resume <id>
+# ------------------------------------------------------------------------------
+cmd_run() {
+    local name="${1:-}"
+    shift || true
+
+    if [ -z "$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica il profilo da usare."
+        echo -e "Uso: ${C_BOLD}agyas <nome> [argomenti agy...]${C_RESET}"
+        return 1
+    fi
+    if [ "$name" = "--help" ] || [ "$name" = "-h" ]; then
+        cmd_help
+        return 0
+    fi
+    validate_profile_name "$name" || return 1
+
+    if [ "${1:-}" = "--" ]; then
+        shift
+    fi
+
+    if [ ! -d "$PROFILES_DIR/$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$name' non trovato. Usa 'agya list'."
+        return 1
+    fi
+
+    local prof_token="$PROFILES_DIR/$name/token.json"
+    if [ ! -f "$prof_token" ] || [ ! -s "$prof_token" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$name' non autenticato. Esegui prima 'agya login $name'."
+        return 1
+    fi
+
+    if [ -z "$REAL_BIN" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Binario nativo 'agy-bin' non trovato."
+        return 1
+    fi
+
+    setup_unified_links "$name"
+    local p_home="$PROFILES_DIR/$name/home"
+
+    # Traduzione argomenti resume
+    local transformed_args=()
+    if [ "${1:-}" = "resume" ]; then
+        shift
+        if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+            transformed_args+=("--conversation" "$1")
+            shift
+        else
+            transformed_args+=("--continue")
+        fi
+    fi
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --resume=*)
+                transformed_args+=("--conversation=${1#--resume=}")
+                shift
+                ;;
+            --resume)
+                if [ $# -gt 1 ] && [[ "$2" != -* ]]; then
+                    transformed_args+=("--conversation" "$2")
+                    shift 2
+                else
+                    transformed_args+=("--continue")
+                    shift
+                fi
+                ;;
+            -r=*)
+                transformed_args+=("--conversation=${1#-r=}")
+                shift
+                ;;
+            -r)
+                if [ $# -gt 1 ] && [[ "$2" != -* ]]; then
+                    transformed_args+=("--conversation" "$2")
+                    shift 2
+                else
+                    transformed_args+=("-r")
+                    shift
+                fi
+                ;;
+            *)
+                transformed_args+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    local exit_code=0
+    AGY_ACCOUNT="$name" HOME="$p_home" "$REAL_BIN" "${transformed_args[@]}" || exit_code=$?
+
+    # Sincronizza eventuali token rinnovati (rigoroso controllo email)
+    local p_token="$p_home/.gemini/antigravity-cli/antigravity-oauth-token"
+    if [ -f "$p_token" ] && [ -s "$p_token" ]; then
+        if safe_sync_token "$p_token" "$name"; then
+            # Se questo account era anche quello predefinito globale, aggiorna anche il file reale
+            if [ -f "$ACTIVE_FILE" ] && [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$name" ]; then
+                cp "$p_token" "$AGY_REAL_TOKEN"
+                chmod 600 "$AGY_REAL_TOKEN"
+            fi
+        fi
+    fi
+
+    return $exit_code
+}
+
+# ------------------------------------------------------------------------------
+# Comando: resume [id] [args...] / sessions / history
+# Permette di riprendere direttamente una sessione da riga di comando
+# oppure di visualizzare la lista delle ultime sessioni disponibili
+# ------------------------------------------------------------------------------
+cmd_resume() {
+    local target_id="${1:-}"
+
+    if [ -n "$target_id" ]; then
+        shift
+        if [ -x "$WRAPPER_BIN" ]; then
+            "$WRAPPER_BIN" --conversation="$target_id" "$@"
+        elif [ -n "$REAL_BIN" ]; then
+            "$REAL_BIN" --conversation="$target_id" "$@"
+        else
+            echo -e "${C_RED}Errore:${C_RESET} Eseguibile agy non trovato."
+            return 1
+        fi
+        return $?
+    fi
+
+    # Nessun ID fornito: mostra le conversazioni recenti unificate
+    local db_path="$AGY_REAL_DIR/conversation_summaries.db"
+    if [ ! -f "$db_path" ]; then
+        echo -e "${C_YELLOW}Nessun database delle conversazioni trovato in $AGY_REAL_DIR.${C_RESET}"
+        return 0
+    fi
+
+    echo -e "${C_BOLD}=== Ultime Sessioni AGY Disponibili (Unificate) ===${C_RESET}\n"
+    python3 - "$db_path" "$IS_TTY" <<'PYEOF'
+import sqlite3
+import sys
+
+db_path = sys.argv[1]
+use_color = sys.argv[2] == "1"
+
+def col(text, code):
+    return f"\033[{code}m{text}\033[0m" if use_color else text
+
+try:
+    con = sqlite3.connect(db_path)
+    cur = con.cursor()
+    rows = cur.execute("""
+        SELECT conversation_id, preview, last_modified_time, workspace_uris, step_count
+        FROM conversation_summaries
+        ORDER BY last_modified_time DESC
+        LIMIT 15
+    """).fetchall()
+
+    if not rows:
+        print("Nessuna conversazione registrata.")
+    else:
+        for idx, r in enumerate(rows, 1):
+            cid, title, mtime, ws, steps = r
+            t_str = (mtime or "")[:19].replace("T", " ")
+            tit = (title or "(Nessun titolo)").strip()
+            if len(tit) > 45:
+                tit = tit[:42] + "..."
+            ws_str = (ws or "").replace("file://", "").replace('["', "").replace('"]', "").replace('"', "")
+            if len(ws_str) > 35:
+                ws_str = "..." + ws_str[-32:]
+            print(f" {col(f'{idx:2d}.', '36')} {col(str(cid), '1')}")
+            print(f"     Titolo: {col(tit, '32')} | Passi: {steps or 0} | Data: {t_str}")
+            if ws_str:
+                print(f"     Workspace: {col(ws_str, '90')}")
+            print()
+    con.close()
+except Exception as e:
+    print("Errore lettura database sessioni:", e)
+PYEOF
+
+    echo -e "${C_BOLD}Come riprendere una sessione:${C_RESET}"
+    echo -e "  1. Diretto con ID    : ${C_CYAN}agy --resume=<ID_CONVERSAZIONE>${C_RESET}"
+    echo -e "  2. Con account spec. : ${C_CYAN}agyas <nome_profilo> --resume=<ID_CONVERSAZIONE>${C_RESET}"
+    echo -e "  3. Dal menu interattivo : Avvia ${C_CYAN}agy${C_RESET} e digita ${C_CYAN}/resume${C_RESET}"
+}
+
+# ------------------------------------------------------------------------------
+# Comando: shell <nome>
+# ------------------------------------------------------------------------------
+cmd_shell() {
+    local name="${1:-}"
+    if [ -z "$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica il profilo da usare."
+        return 1
+    fi
+    validate_profile_name "$name" || return 1
+
+    if [ ! -d "$PROFILES_DIR/$name" ] || [ ! -f "$PROFILES_DIR/$name/token.json" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$name' non valido o non autenticato."
+        return 1
+    fi
+
+    setup_unified_links "$name"
+    local p_home="$PROFILES_DIR/$name/home"
+
+    echo -e "${C_GREEN}Avvio sub-shell per account '${C_BOLD}$name${C_RESET}${C_GREEN}'...${C_RESET}"
+    echo -e "Tutti i comandi 'agy' useranno l'account '$name'."
+    echo -e "Sessioni e conversazioni rimangono condivise ed accessibili."
+    echo -e "Digita '${C_BOLD}exit${C_RESET}' per tornare alla shell normale.\n"
+
+    AGY_ACCOUNT="$name" HOME="$p_home" "${SHELL:-/bin/bash}"
+}
+
+# ------------------------------------------------------------------------------
+# Comando: remove / rm / delete <nome>
+# ------------------------------------------------------------------------------
+cmd_remove() {
+    local name="${1:-}"
+    if [ -z "$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Specifica il profilo da eliminare."
+        return 1
+    fi
+    validate_profile_name "$name" || return 1
+
+    if [ ! -d "$PROFILES_DIR/$name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$name' non trovato."
+        return 1
+    fi
+
+    if [ -f "$ACTIVE_FILE" ] && [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$name" ]; then
+        echo -e "${C_YELLOW}Attenzione: Il profilo '$name' è attualmente attivo!${C_RESET}"
+    fi
+
+    read -r -p "Sei sicuro di voler eliminare il profilo '$name'? [s/N] " confirm
+    if [[ "$confirm" =~ ^[sSyY]$ ]]; then
+        rm -rf "$PROFILES_DIR/$name"
+        if [ -f "$ACTIVE_FILE" ] && [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$name" ]; then
+            rm -f "$ACTIVE_FILE"
+        fi
+        echo -e "${C_GREEN}✓ Profilo '$name' eliminato.${C_RESET}"
+    else
+        echo "Operazione annullata."
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Comando: rename <vecchio> <nuovo>
+# ------------------------------------------------------------------------------
+cmd_rename() {
+    local old_name="${1:-}"
+    local new_name="${2:-}"
+    if [ -z "$old_name" ] || [ -z "$new_name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Uso: agya rename <vecchio_nome> <nuovo_nome>"
+        return 1
+    fi
+    validate_profile_name "$old_name" || return 1
+    validate_profile_name "$new_name" || return 1
+
+    if [ ! -d "$PROFILES_DIR/$old_name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Profilo '$old_name' non trovato."
+        return 1
+    fi
+
+    if [ -d "$PROFILES_DIR/$new_name" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Un profilo con nome '$new_name' esiste già."
+        return 1
+    fi
+
+    mv "$PROFILES_DIR/$old_name" "$PROFILES_DIR/$new_name"
+    if [ -f "$ACTIVE_FILE" ] && [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$old_name" ]; then
+        echo "$new_name" > "$ACTIVE_FILE"
+    fi
+
+    setup_unified_links "$new_name"
+    echo -e "${C_GREEN}✓ Profilo '$old_name' rinominato in '$new_name'.${C_RESET}"
+}
+
+# ------------------------------------------------------------------------------
+# Comando: install
+# Configura e installa il wrapper agy, i comandi agya/agys/agyas
+# e l'autocompletamento bash in modo portabile per l'utente Linux corrente.
+# ------------------------------------------------------------------------------
+cmd_install() {
+    local script_path
+    script_path="$(realpath "$0")"
+    local script_dir
+    script_dir="$(dirname "$script_path")"
+    local wrapper_src="$script_dir/agy-wrapper"
+    local user_bin_dir="$REAL_HOME/.local/bin"
+
+    echo -e "${C_BOLD}Configurazione e installazione dell'integrazione di sistema...${C_RESET}"
+    mkdir -p "$user_bin_dir"
+
+    # 1. Individua o preserva il binario nativo di Antigravity CLI come agy-bin
+    local primary_bin=""
+    local c
+    for c in \
+        "$user_bin_dir/agy-bin" \
+        "/usr/local/bin/agy-bin" \
+        "/usr/bin/agy-bin" \
+        "$AGY_REAL_DIR/bin/agy-bin" \
+        "$(command -v agy-bin 2>/dev/null || true)"; do
+        if [ -n "$c" ] && [ -x "$c" ] && [ ! -d "$c" ]; then
+            primary_bin="$c"
+            break
+        fi
+    done
+
+    if [ -z "$primary_bin" ]; then
+        for c in "$user_bin_dir/agy" "/usr/local/bin/agy" "$(command -v agy 2>/dev/null || true)"; do
+            if is_native_agy "$c"; then
+                local real_c
+                real_c="$(realpath "$c" 2>/dev/null || echo "$c")"
+                primary_bin="$user_bin_dir/agy-bin"
+                if [ "$(dirname "$real_c")" = "$user_bin_dir" ] && [ ! -L "$c" ]; then
+                    mv "$c" "$primary_bin"
+                else
+                    cp -p "$real_c" "$primary_bin"
+                fi
+                chmod +x "$primary_bin"
+                break
+            fi
+        done
+    fi
+
+    if [ -z "$primary_bin" ]; then
+        echo -e "${C_YELLOW}Avviso:${C_RESET} Binario nativo 'agy' o 'agy-bin' non trovato. Installa prima Antigravity CLI."
+    fi
+
+    # 2. Determina le directory target (utente locale + /usr/local/bin se scrivibile)
+    local bin_dirs=("$user_bin_dir")
+    if [ -w "/usr/local/bin" ] || [ "$(id -u)" -eq 0 ]; then
+        mkdir -p "/usr/local/bin"
+        bin_dirs+=("/usr/local/bin")
+    fi
+
+    # 3. Installa wrapper agy e comandi agya, agys, agyas
+    if [ -f "$wrapper_src" ]; then
+        chmod +x "$wrapper_src"
+        rm -f "$user_bin_dir/agy" 2>/dev/null || true
+        cp "$wrapper_src" "$user_bin_dir/agy"
+        chmod +x "$user_bin_dir/agy"
+        if [ -w "/usr/local/bin" ] || [ "$(id -u)" -eq 0 ]; then
+            ln -sf "$user_bin_dir/agy" "/usr/local/bin/agy"
+            if [ -n "$primary_bin" ] && [ "$primary_bin" != "/usr/local/bin/agy-bin" ]; then
+                ln -sf "$primary_bin" "/usr/local/bin/agy-bin" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    local bdir
+    for bdir in "${bin_dirs[@]}"; do
+        mkdir -p "$bdir"
+        ln -sf "$script_path" "$bdir/agya"
+        ln -sf "$script_path" "$bdir/agys"
+        ln -sf "$script_path" "$bdir/agyas"
+        ln -sf "$script_path" "$bdir/agy-account"
+        ln -sf "$script_path" "$bdir/agy-switch"
+        ln -sf "$script_path" "$bdir/agy-as"
+    done
+
+    # 4. Esegui la riparazione e l'unificazione delle sessioni
+    repair_all_conversations
+
+    # 5. Configura autocompletamento in ~/.bashrc in modo idempotente
+    local rc_targets=("$REAL_HOME/.bashrc")
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        local sudo_home
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+        if [ -n "$sudo_home" ] && [ -f "$sudo_home/.bashrc" ] && [ "$sudo_home" != "$REAL_HOME" ]; then
+            rc_targets+=("$sudo_home/.bashrc")
+        fi
+    fi
+
+    local b_rc
+    for b_rc in "${rc_targets[@]}"; do
+        if [ -f "$b_rc" ]; then
+            python3 - "$b_rc" <<'PYEOF'
+import re, sys
+
+rc_path = sys.argv[1]
+content = open(rc_path, "r", encoding="utf-8", errors="replace").read()
+
+content = re.sub(
+    r"\n?# >>> agya completion >>>.*?# <<< agya completion <<<\n?",
+    "\n",
+    content,
+    flags=re.DOTALL,
+)
+content = re.sub(
+    r"\n?# Completamento automatico comandi agy / agya / agys / agyas.*?complete -F _agy_account_completion agy-as\n?",
+    "\n",
+    content,
+    flags=re.DOTALL,
+)
+
+completion_block = """
+# >>> agya completion >>>
+_agy_account_completion() {
+    local cur prev subcmds profiles
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    subcmds="list switch add login save whoami run shell resume sessions history remove rename sync repair install version help"
+
+    local base_dir="${AGY_ACCOUNTS_DIR:-$HOME/.agy-accounts}"
+    if [ -d "$base_dir/profiles" ]; then
+        profiles="$(ls "$base_dir/profiles" 2>/dev/null)"
+    fi
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$subcmds" -- "$cur") )
+    elif [ "$COMP_CWORD" -eq 2 ]; then
+        case "$prev" in
+            switch|use|run|exec|shell|remove|rm|delete|rename|login|add|new)
+                COMPREPLY=( $(compgen -W "$profiles" -- "$cur") )
+                ;;
+            list|ls|whoami|current|status)
+                COMPREPLY=( $(compgen -W "--offline --cached" -- "$cur") )
+                ;;
+        esac
+    fi
+    return 0
+}
+complete -F _agy_account_completion agya
+complete -F _agy_account_completion agys
+complete -F _agy_account_completion agyas
+complete -F _agy_account_completion agy-account
+complete -F _agy_account_completion agy-switch
+complete -F _agy_account_completion agy-as
+# <<< agya completion <<<
+"""
+
+content = content.rstrip() + "\n" + completion_block
+with open(rc_path, "w", encoding="utf-8") as f:
+    f.write(content)
+PYEOF
+        fi
+    done
+
+    echo -e "${C_GREEN}✓ Installazione e configurazione completate con successo!${C_RESET}"
+    echo -e "  - ${C_CYAN}agy${C_RESET}    : Wrapper con supporto nativo a ${C_BOLD}--resume=<id>${C_RESET} e ${C_BOLD}/resume${C_RESET}"
+    echo -e "  - ${C_CYAN}agya${C_RESET}   : Gestore account Google e sessioni"
+    echo -e "  - ${C_CYAN}agys${C_RESET}   : Cambio account rapido permanente"
+    echo -e "  - ${C_CYAN}agyas${C_RESET}  : Esecuzione di comandi al volo con account specifico"
+    if [[ ":$PATH:" != *":$user_bin_dir:"* ]] && [ ! -w "/usr/local/bin" ]; then
+        echo -e "${C_YELLOW}Nota:${C_RESET} Aggiungi '${C_BOLD}$user_bin_dir${C_RESET}' al tuo PATH se non è già incluso."
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Versione
+# ------------------------------------------------------------------------------
+cmd_version() {
+    local script_path script_dir ver_file ver="dev"
+    script_path="$(realpath "$0" 2>/dev/null || echo "$0")"
+    script_dir="$(dirname "$script_path")"
+    ver_file="$script_dir/VERSION"
+    if [ -f "$ver_file" ]; then
+        ver="$(tr -d '[:space:]' < "$ver_file")"
+    fi
+    echo "Antigravity CLI Accounts (agya) v${ver}"
+}
+
+# ------------------------------------------------------------------------------
+# Guida / Help
+# ------------------------------------------------------------------------------
+cmd_help() {
+    echo -e "${C_BOLD}Uso:${C_RESET} agya <comando> [opzioni]  (alias: agy-account)"
+    echo ""
+    echo -e "${C_BOLD}Comandi Principali:${C_RESET}"
+    echo -e "  ${C_CYAN}agya list${C_RESET} (ls) [--offline]     Verifica token, rinnovo e piano Google AI di tutti i profili"
+    echo -e "  ${C_CYAN}agya whoami${C_RESET} [--offline]        Mostra dettagli e piano Google AI dell'account attivo"
+    echo -e "  ${C_CYAN}agys <nome>${C_RESET}                    Passa all'account <nome> in modo permanente per tutti i comandi 'agy'"
+    echo -e "  ${C_CYAN}agya switch <nome>${C_RESET} (use)        Uguale ad 'agys <nome>'"
+    echo -e "  ${C_CYAN}agya login <nome>${C_RESET} (add, new)    Esegue il login di un account Google e lo salva come <nome>"
+    echo -e "  ${C_CYAN}agya save <nome>${C_RESET} (import)       Salva la sessione Google attualmente attiva come profilo <nome>"
+    echo -e "  ${C_CYAN}agyas <nome> [args...]${C_RESET}         Esegue agy con l'account <nome> SENZA cambiare il default globale"
+    echo -e "  ${C_CYAN}agya shell <nome>${C_RESET}              Apre una sub-shell configurata sull'account <nome>"
+    echo -e "  ${C_CYAN}agya resume [id]${C_RESET} (sessions)     Mostra le sessioni recenti o riprende la sessione [id]"
+    echo -e "  ${C_CYAN}agya repair${C_RESET}                    Unifica e sincronizza tutte le conversazioni pregresse"
+    echo -e "  ${C_CYAN}agya remove <nome>${C_RESET} (rm)         Elimina il profilo salvato"
+    echo -e "  ${C_CYAN}agya rename <vecchio> <nuovo>${C_RESET}  Rinomina un profilo"
+    echo -e "  ${C_CYAN}agya sync${C_RESET}                      Sincronizza in sicurezza i token rinnovati"
+    echo -e "  ${C_CYAN}agya install${C_RESET}                   Installa wrapper, link di sistema e completamento TAB"
+    echo -e "  ${C_CYAN}agya version${C_RESET} (--version, -v)   Mostra la versione corrente"
+    echo -e "  ${C_CYAN}agya help${C_RESET}                      Mostra questo messaggio di aiuto"
+    echo ""
+    echo -e "${C_BOLD}Gestione Sessioni e Ripresa (/resume e --resume):${C_RESET}"
+    echo -e "  Tutte le sessioni sono condivise tra i profili configurati sullo stesso utente Linux."
+    echo -e "  Puoi riprendere qualsiasi sessione locale con qualunque profilo:"
+    echo -e "    - ${C_GREEN}agy --resume=<ID_CONV>${C_RESET}       (oppure: agy --resume <ID_CONV>)"
+    echo -e "    - ${C_GREEN}agyas <profilo> --resume=<ID>${C_RESET} (riprende la sessione usando un profilo specifico)"
+    echo -e "    - Nel prompt interattivo di ${C_BOLD}agy${C_RESET}, digita ${C_GREEN}/resume${C_RESET} per scegliere da lista completa."
+    echo ""
+    echo -e "${C_BOLD}Esempi d'Uso:${C_RESET}"
+    echo -e "  # 1. Cambia account predefinito:"
+    echo -e "     agys lavoro"
+    echo -e "     agys personale"
+    echo ""
+    echo -e "  # 2. Mostra le ultime sessioni disponibili:"
+    echo -e "     agya resume"
+    echo ""
+    echo -e "  # 3. Riprendi una sessione con l'account predefinito:"
+    echo -e "     agy --resume=<ID_CONVERSAZIONE>"
+    echo ""
+    echo -e "  # 4. Riprendi una sessione con un altro account al volo:"
+    echo -e "     agyas personale --resume=<ID_CONVERSAZIONE>"
+}
+
+# ------------------------------------------------------------------------------
+# Dispatcher Comandi
+# ------------------------------------------------------------------------------
+main() {
+    local cmd="${1:-}"
+
+    # Controllo se invocato tramite link simbolico specifico
+    local inv_name
+    inv_name="$(basename "$0")"
+    if [ "$inv_name" = "agys" ] || [ "$inv_name" = "agy-switch" ]; then
+        shift || true
+        cmd_switch "$cmd" "$@"
+        return
+    elif [ "$inv_name" = "agyas" ] || [ "$inv_name" = "agy-as" ]; then
+        shift || true
+        cmd_run "$cmd" "$@"
+        return
+    fi
+
+    case "$cmd" in
+        list|ls)
+            shift
+            cmd_list "$@"
+            ;;
+        whoami|current|status)
+            shift
+            cmd_whoami "$@"
+            ;;
+        switch|use)
+            shift
+            cmd_switch "$@"
+            ;;
+        save|import)
+            shift
+            cmd_save "$@"
+            ;;
+        add|login|new)
+            shift
+            cmd_add "$@"
+            ;;
+        run|exec)
+            shift
+            cmd_run "$@"
+            ;;
+        resume|sessions|history)
+            shift
+            cmd_resume "$@"
+            ;;
+        repair|fix-conversations)
+            repair_all_conversations
+            echo -e "${C_GREEN}✓ Riparazione e unificazione conversazioni completata con successo.${C_RESET}"
+            ;;
+        shell)
+            shift
+            cmd_shell "$@"
+            ;;
+        remove|rm|delete)
+            shift
+            cmd_remove "$@"
+            ;;
+        rename)
+            shift
+            cmd_rename "$@"
+            ;;
+        sync)
+            auto_sync_active
+            echo -e "${C_GREEN}✓ Sincronizzazione token completata.${C_RESET}"
+            ;;
+        install)
+            cmd_install
+            ;;
+        version|--version|-v)
+            cmd_version
+            ;;
+        help|--help|-h|"")
+            cmd_help
+            ;;
+        *)
+            echo -e "${C_RED}Comando sconosciuto:${C_RESET} '$cmd'"
+            echo -e "Esegui '${C_BOLD}agya help${C_RESET}' per la lista dei comandi disponibili."
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

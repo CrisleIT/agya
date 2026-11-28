@@ -1,0 +1,23 @@
+# Credenziali locali e profili OAuth (MAI committare)
+.agy-accounts/
+token.json
+meta.json
+antigravity-oauth-token
+*.token
+*.key
+*.pem
+
+# File temporanei e backup
+*.tmp
+*.bak
+*.orig
+*.log
+.DS_Store
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Configurazione locale eventuale
+.env
+*.local

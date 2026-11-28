@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# agy - Wrapper intelligente per Google Antigravity CLI
+# Traduce --resume=<id> / --resume <id> in --conversation=<id>
+# e garantisce la corretta sincronizzazione dell'account attivo
+# ==============================================================================
+
+# 1. Risoluzione della vera HOME per account tracking e ricerca binario
+TRUE_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+[ -z "$TRUE_HOME" ] && TRUE_HOME="${HOME%%/.agy-accounts*}"
+REAL_HOME="${TRUE_HOME:-${HOME:-/root}}"
+
+# Trova il binario nativo reale agy-bin
+REAL_BIN=""
+for candidate in \
+    "${REAL_HOME}/.local/bin/agy-bin" \
+    "${HOME}/.local/bin/agy-bin" \
+    "/usr/local/bin/agy-bin" \
+    "/usr/bin/agy-bin" \
+    "/root/.local/bin/agy-bin" \
+    "${REAL_HOME}/.gemini/antigravity-cli/bin/agy-bin"; do
+    if [ -x "$candidate" ]; then
+        REAL_BIN="$candidate"
+        break
+    fi
+done
+
+if [ -z "$REAL_BIN" ]; then
+    REAL_BIN="$(command -v agy-bin 2>/dev/null || true)"
+fi
+
+if [ -z "$REAL_BIN" ] || [ ! -x "$REAL_BIN" ]; then
+    echo "Errore: binario reale 'agy-bin' non trovato!" >&2
+    exit 1
+fi
+
+# 2. Traduzione trasparente degli argomenti resume:
+# --resume=<id>  -> --conversation=<id>
+# --resume <id>  -> --conversation <id>
+# -r <id>        -> --conversation <id>
+# -r=<id>        -> --conversation=<id>
+# resume <id>    -> --conversation <id>
+# --resume       -> --continue
+# resume         -> --continue
+
+ARGS=()
+if [ "${1:-}" = "resume" ]; then
+    shift
+    if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+        ARGS+=("--conversation" "$1")
+        shift
+    else
+        ARGS+=("--continue")
+    fi
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --resume=*)
+            ARGS+=("--conversation=${1#--resume=}")
+            shift
+            ;;
+        --resume)
+            if [ $# -gt 1 ] && [[ "$2" != -* ]]; then
+                ARGS+=("--conversation" "$2")
+                shift 2
+            else
+                ARGS+=("--continue")
+                shift
+            fi
+            ;;
+        -r=*)
+            ARGS+=("--conversation=${1#-r=}")
+            shift
+            ;;
+        -r)
+            if [ $# -gt 1 ] && [[ "$2" != -* ]]; then
+                ARGS+=("--conversation" "$2")
+                shift 2
+            else
+                ARGS+=("-r")
+                shift
+            fi
+            ;;
+        *)
+            ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+BASE_STORAGE_DIR="${AGY_ACCOUNTS_DIR:-$REAL_HOME/.agy-accounts}"
+ACTIVE_FILE="$BASE_STORAGE_DIR/active"
+PROFILES_DIR="$BASE_STORAGE_DIR/profiles"
+GEMINI_DIR="$REAL_HOME/.gemini/antigravity-cli"
+TOKEN_FILE="$GEMINI_DIR/antigravity-oauth-token"
+
+# Se non siamo in un ambiente isolato esplicito (AGY_ACCOUNT non impostato):
+# assicuriamoci che il token attivo coincida con il profilo attivo
+if [ -z "${AGY_ACCOUNT:-}" ] && [ -f "$ACTIVE_FILE" ]; then
+    ACTIVE_NAME="$(cat "$ACTIVE_FILE" 2>/dev/null || true)"
+    if [ -n "$ACTIVE_NAME" ] && [ -d "$PROFILES_DIR/$ACTIVE_NAME" ]; then
+        PROF_TOKEN="$PROFILES_DIR/$ACTIVE_NAME/token.json"
+
+        # Se il token in ~/.gemini non esiste o è vuoto ma il profilo ne ha uno, ripristinalo
+        if [ ! -s "$TOKEN_FILE" ] && [ -s "$PROF_TOKEN" ]; then
+            mkdir -p "$GEMINI_DIR"
+            cp "$PROF_TOKEN" "$TOKEN_FILE"
+            chmod 600 "$TOKEN_FILE"
+        fi
+    fi
+fi
+
+# 3. Funzione di sincronizzazione sicura post-esecuzione
+sync_on_exit() {
+    local exit_c=$?
+    if [ -z "${AGY_ACCOUNT:-}" ] && [ -f "$ACTIVE_FILE" ]; then
+        local active_n
+        active_n="$(cat "$ACTIVE_FILE" 2>/dev/null || true)"
+        if [ -n "$active_n" ] && [ -d "$PROFILES_DIR/$active_n" ]; then
+            local prof_meta="$PROFILES_DIR/$active_n/meta.json"
+            local prof_token="$PROFILES_DIR/$active_n/token.json"
+            local prof_home_token="$PROFILES_DIR/$active_n/home/.gemini/antigravity-cli/antigravity-oauth-token"
+
+            if [ -s "$TOKEN_FILE" ] && [ -f "$prof_meta" ]; then
+                python3 - "$prof_meta" "$TOKEN_FILE" "$prof_token" "$prof_home_token" <<'PYEOF' 2>/dev/null || true
+import base64
+import json
+import os
+import sys
+import tempfile
+
+prof_meta, token_file, prof_token, prof_home_token = sys.argv[1:5]
+
+def atomic_copy(raw_bytes, dst_path):
+    parent = os.path.dirname(dst_path)
+    if not os.path.isdir(parent):
+        return
+    fd, tmp_p = tempfile.mkstemp(prefix=".tmp_", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_bytes)
+        os.chmod(tmp_p, 0o600)
+        os.replace(tmp_p, dst_path)
+    except Exception:
+        if os.path.exists(tmp_p):
+            os.unlink(tmp_p)
+
+try:
+    with open(prof_meta, "r", encoding="utf-8") as f:
+        meta_email = (json.load(f).get("email") or "").strip()
+    with open(token_file, "rb") as f:
+        raw = f.read()
+    d = json.loads(raw.decode("utf-8"))
+    token_email = (d.get("id_token_email") or d.get("email") or "").strip()
+    if not token_email:
+        id_token = d.get("id_token", "")
+        if id_token and "." in id_token:
+            parts = id_token.split(".")
+            if len(parts) >= 2:
+                b64 = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+                payload = json.loads(base64.urlsafe_b64decode(b64.encode()).decode("utf-8", errors="replace"))
+                token_email = (payload.get("email") or "").strip()
+    if meta_email and token_email and meta_email == token_email:
+        existing = open(prof_token, "rb").read() if os.path.isfile(prof_token) else b""
+        if existing != raw:
+            atomic_copy(raw, prof_token)
+        if os.path.isdir(os.path.dirname(prof_home_token)):
+            existing_home = open(prof_home_token, "rb").read() if os.path.isfile(prof_home_token) else b""
+            if existing_home != raw:
+                atomic_copy(raw, prof_home_token)
+except Exception:
+    pass
+PYEOF
+            fi
+        fi
+    fi
+    exit $exit_c
+}
+
+trap sync_on_exit EXIT
+
+# 4. Esecuzione del binario nativo
+"$REAL_BIN" "${ARGS[@]}"

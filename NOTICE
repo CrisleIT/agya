@@ -1,0 +1,13 @@
+Antigravity CLI Accounts (agya)
+Copyright 2026 Cristian Salvo Leonardi (https://www.crisle.it)
+
+This product includes original shell and Python utility scripts developed by
+Cristian Salvo Leonardi and licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+Third-party / external software notice:
+This repository does NOT include, modify, or redistribute Google Antigravity
+CLI (agy) or any Google proprietary software, binaries, or credentials.
+The Apache License 2.0 applies solely to the files in this repository;
+Google Antigravity CLI remains subject to Google's Terms of Service and the
+Google Antigravity Additional Terms of Service.
