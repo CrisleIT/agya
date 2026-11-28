@@ -4,6 +4,8 @@
 # Permette di memorizzare e passare in modo permanente tra diversi account Google.
 # Supporta la condivisione unificata delle sessioni (/resume e --resume=<id>)
 # su qualsiasi account senza perdita di cronologia né conflitti di token.
+# Sviluppato da Cristian Salvo Leonardi (https://www.crisle.it) mediante l'uso
+# di sistemi di Intelligenza Artificiale (IA). Licenza: Apache-2.0.
 # ==============================================================================
 
 set -eo pipefail

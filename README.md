@@ -186,6 +186,7 @@ This project is designed around local credential safety and compliance with the 
 - **Developer:** Cristian Salvo Leonardi
 - **Project codename:** `agya`
 - **Website:** [https://www.crisle.it](https://www.crisle.it)
+- **Development:** Developed using Artificial Intelligence (AI) systems
 - **License:** [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) — applies solely to the files in this repository; Google Antigravity CLI remains governed by Google's Terms of Service)
 
 ---

@@ -187,6 +187,7 @@ Questo strumento è stato progettato tenendo conto della sicurezza locale e dei 
 - **Sviluppatore:** Cristian Salvo Leonardi
 - **Nome in codice progetto:** `agya`
 - **Sito Web:** [https://www.crisle.it](https://www.crisle.it)
+- **Sviluppo:** Progetto sviluppato mediante l'uso di sistemi di Intelligenza Artificiale (IA)
 - **Licenza:** [Apache License 2.0](LICENSE) (vedi [NOTICE](NOTICE) — si applica esclusivamente ai file di questo repository; Google Antigravity CLI resta regolato dai Termini di Servizio di Google)
 
 ---

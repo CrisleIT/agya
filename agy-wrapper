@@ -3,6 +3,8 @@
 # agy - Wrapper intelligente per Google Antigravity CLI
 # Traduce --resume=<id> / --resume <id> in --conversation=<id>
 # e garantisce la corretta sincronizzazione dell'account attivo
+# Sviluppato da Cristian Salvo Leonardi (https://www.crisle.it) mediante l'uso
+# di sistemi di Intelligenza Artificiale (IA). Licenza: Apache-2.0.
 # ==============================================================================
 
 # 1. Risoluzione della vera HOME per account tracking e ricerca binario
