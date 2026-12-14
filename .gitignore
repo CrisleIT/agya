@@ -3,6 +3,8 @@
 token.json
 meta.json
 antigravity-oauth-token
+antigravity-oauth-token-unified
+antigravity-oauth-token-unified-session
 *.token
 *.key
 *.pem

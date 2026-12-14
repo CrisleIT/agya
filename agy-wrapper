@@ -96,6 +96,8 @@ ACTIVE_FILE="$BASE_STORAGE_DIR/active"
 PROFILES_DIR="$BASE_STORAGE_DIR/profiles"
 GEMINI_DIR="$REAL_HOME/.gemini/antigravity-cli"
 TOKEN_FILE="$GEMINI_DIR/antigravity-oauth-token"
+UNIFIED_TOKEN_FILE="$GEMINI_DIR/antigravity-oauth-token-unified"
+UNIFIED_SESSION_FILE="$GEMINI_DIR/antigravity-oauth-token-unified-session"
 
 # Se non siamo in un ambiente isolato esplicito (AGY_ACCOUNT non impostato):
 # assicuriamoci che il token attivo coincida con il profilo attivo
@@ -103,12 +105,83 @@ if [ -z "${AGY_ACCOUNT:-}" ] && [ -f "$ACTIVE_FILE" ]; then
     ACTIVE_NAME="$(cat "$ACTIVE_FILE" 2>/dev/null || true)"
     if [ -n "$ACTIVE_NAME" ] && [ -d "$PROFILES_DIR/$ACTIVE_NAME" ]; then
         PROF_TOKEN="$PROFILES_DIR/$ACTIVE_NAME/token.json"
+        PROF_META="$PROFILES_DIR/$ACTIVE_NAME/meta.json"
 
-        # Se il token in ~/.gemini non esiste o è vuoto ma il profilo ne ha uno, ripristinalo
-        if [ ! -s "$TOKEN_FILE" ] && [ -s "$PROF_TOKEN" ]; then
-            mkdir -p "$GEMINI_DIR"
-            cp "$PROF_TOKEN" "$TOKEN_FILE"
-            chmod 600 "$TOKEN_FILE"
+        # Se il token in ~/.gemini non esiste o è vuoto (o va migrato al formato unified) ma il profilo ne ha uno, ripristinalo
+        if [ -s "$PROF_TOKEN" ]; then
+            if [ ! -s "$TOKEN_FILE" ] && [ ! -s "$UNIFIED_TOKEN_FILE" ]; then
+                python3 - "$PROF_TOKEN" "$GEMINI_DIR" <<'PYEOF' 2>/dev/null || true
+import json, os, sys, tempfile
+
+prof_token, gemini_dir = sys.argv[1:3]
+os.makedirs(gemini_dir, exist_ok=True)
+with open(prof_token, "rb") as f:
+    raw = f.read()
+d = json.loads(raw.decode("utf-8"))
+is_unified = isinstance(d, dict) and d.get("unified") is True
+dst = os.path.join(gemini_dir, "antigravity-oauth-token-unified" if is_unified else "antigravity-oauth-token")
+fd, tmp_p = tempfile.mkstemp(prefix=".tmp_", dir=gemini_dir)
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+    os.chmod(tmp_p, 0o600)
+    os.replace(tmp_p, dst)
+except Exception:
+    if os.path.exists(tmp_p):
+        os.unlink(tmp_p)
+if is_unified:
+    sess = os.path.join(gemini_dir, "antigravity-oauth-token-unified-session")
+    open(sess, "a").close()
+    os.chmod(sess, 0o600)
+PYEOF
+            elif [ -s "$TOKEN_FILE" ] && [ ! -s "$UNIFIED_TOKEN_FILE" ]; then
+                python3 - "$PROF_TOKEN" "$PROF_META" "$TOKEN_FILE" "$GEMINI_DIR" <<'PYEOF' 2>/dev/null || true
+import base64, json, os, sys, tempfile
+
+prof_token, prof_meta, token_file, gemini_dir = sys.argv[1:5]
+
+def extract_email(d):
+    em = (d.get("id_token_email") or d.get("email") or "").strip()
+    if em:
+        return em
+    id_tok = d.get("id_token", "")
+    if id_tok and "." in id_tok:
+        parts = id_tok.split(".")
+        if len(parts) >= 2:
+            b64 = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(b64.encode()).decode("utf-8", errors="replace"))
+            return (payload.get("email") or "").strip()
+    return ""
+
+with open(prof_token, "rb") as f:
+    raw_prof = f.read()
+d_prof = json.loads(raw_prof.decode("utf-8"))
+if isinstance(d_prof, dict) and d_prof.get("unified") is True:
+    with open(token_file, "rb") as f:
+        d_tok = json.loads(f.read().decode("utf-8"))
+    meta_email = ""
+    if os.path.isfile(prof_meta):
+        meta_email = (json.load(open(prof_meta, "r", encoding="utf-8")).get("email") or "").strip()
+    tok_email = extract_email(d_tok)
+    prof_email = extract_email(d_prof)
+    if (meta_email and tok_email == meta_email) or (prof_email and tok_email == prof_email):
+        dst = os.path.join(gemini_dir, "antigravity-oauth-token-unified")
+        fd, tmp_p = tempfile.mkstemp(prefix=".tmp_", dir=gemini_dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw_prof)
+            os.chmod(tmp_p, 0o600)
+            os.replace(tmp_p, dst)
+        except Exception:
+            if os.path.exists(tmp_p):
+                os.unlink(tmp_p)
+        sess = os.path.join(gemini_dir, "antigravity-oauth-token-unified-session")
+        open(sess, "a").close()
+        os.chmod(sess, 0o600)
+        if os.path.isfile(token_file):
+            os.unlink(token_file)
+PYEOF
+            fi
         fi
     fi
 fi
@@ -122,17 +195,26 @@ sync_on_exit() {
         if [ -n "$active_n" ] && [ -d "$PROFILES_DIR/$active_n" ]; then
             local prof_meta="$PROFILES_DIR/$active_n/meta.json"
             local prof_token="$PROFILES_DIR/$active_n/token.json"
-            local prof_home_token="$PROFILES_DIR/$active_n/home/.gemini/antigravity-cli/antigravity-oauth-token"
+            local prof_home_cli="$PROFILES_DIR/$active_n/home/.gemini/antigravity-cli"
+            local active_token=""
 
-            if [ -s "$TOKEN_FILE" ] && [ -f "$prof_meta" ]; then
-                python3 - "$prof_meta" "$TOKEN_FILE" "$prof_token" "$prof_home_token" <<'PYEOF' 2>/dev/null || true
+            if [ -s "$UNIFIED_TOKEN_FILE" ] && { [ -e "$UNIFIED_SESSION_FILE" ] || [ ! -s "$TOKEN_FILE" ]; }; then
+                active_token="$UNIFIED_TOKEN_FILE"
+            elif [ -s "$TOKEN_FILE" ]; then
+                active_token="$TOKEN_FILE"
+            elif [ -s "$UNIFIED_TOKEN_FILE" ]; then
+                active_token="$UNIFIED_TOKEN_FILE"
+            fi
+
+            if [ -n "$active_token" ] && [ -s "$active_token" ] && [ -f "$prof_meta" ]; then
+                python3 - "$prof_meta" "$active_token" "$prof_token" "$prof_home_cli" <<'PYEOF' 2>/dev/null || true
 import base64
 import json
 import os
 import sys
 import tempfile
 
-prof_meta, token_file, prof_token, prof_home_token = sys.argv[1:5]
+prof_meta, token_file, prof_token, prof_home_cli = sys.argv[1:5]
 
 def atomic_copy(raw_bytes, dst_path):
     parent = os.path.dirname(dst_path)
@@ -167,10 +249,28 @@ try:
         existing = open(prof_token, "rb").read() if os.path.isfile(prof_token) else b""
         if existing != raw:
             atomic_copy(raw, prof_token)
-        if os.path.isdir(os.path.dirname(prof_home_token)):
-            existing_home = open(prof_home_token, "rb").read() if os.path.isfile(prof_home_token) else b""
+        if os.path.isdir(prof_home_cli):
+            is_unified = isinstance(d, dict) and d.get("unified") is True
+            if is_unified:
+                dst_tok = os.path.join(prof_home_cli, "antigravity-oauth-token-unified")
+                sess_tok = os.path.join(prof_home_cli, "antigravity-oauth-token-unified-session")
+                stale_tok = os.path.join(prof_home_cli, "antigravity-oauth-token")
+            else:
+                dst_tok = os.path.join(prof_home_cli, "antigravity-oauth-token")
+                sess_tok = None
+                stale_tok = os.path.join(prof_home_cli, "antigravity-oauth-token-unified")
+            existing_home = open(dst_tok, "rb").read() if os.path.isfile(dst_tok) else b""
             if existing_home != raw:
-                atomic_copy(raw, prof_home_token)
+                atomic_copy(raw, dst_tok)
+            if sess_tok and not os.path.isfile(sess_tok):
+                open(sess_tok, "a").close()
+                os.chmod(sess_tok, 0o600)
+            if os.path.isfile(stale_tok):
+                os.unlink(stale_tok)
+            if not is_unified:
+                stale_sess = os.path.join(prof_home_cli, "antigravity-oauth-token-unified-session")
+                if os.path.isfile(stale_sess):
+                    os.unlink(stale_sess)
 except Exception:
     pass
 PYEOF

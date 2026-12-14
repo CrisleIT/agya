@@ -27,6 +27,8 @@ fi
 
 AGY_REAL_DIR="$REAL_HOME/.gemini/antigravity-cli"
 AGY_REAL_TOKEN="$AGY_REAL_DIR/antigravity-oauth-token"
+AGY_REAL_TOKEN_UNIFIED="$AGY_REAL_DIR/antigravity-oauth-token-unified"
+AGY_REAL_TOKEN_UNIFIED_SESSION="$AGY_REAL_DIR/antigravity-oauth-token-unified-session"
 PROFILES_DIR="$BASE_STORAGE_DIR/profiles"
 ACTIVE_FILE="$BASE_STORAGE_DIR/active"
 
@@ -270,6 +272,58 @@ get_profile_email() {
     echo "$email"
 }
 
+# Verifica se un file token usa il formato unified
+is_unified_token() {
+    local token_file="$1"
+    [ -f "$token_file" ] && [ -s "$token_file" ] || return 1
+    python3 -c "import sys, json; d = json.load(open(sys.argv[1], 'r', encoding='utf-8')); sys.exit(0 if isinstance(d, dict) and d.get('unified') is True else 1)" "$token_file" 2>/dev/null
+}
+
+# Determina il file token attivo in una cartella antigravity-cli
+resolve_cli_token_file() {
+    local cli_dir="$1"
+    local unified="$cli_dir/antigravity-oauth-token-unified"
+    local unified_sess="$cli_dir/antigravity-oauth-token-unified-session"
+    local legacy="$cli_dir/antigravity-oauth-token"
+    if [ -f "$unified" ] && [ -s "$unified" ] && { [ -e "$unified_sess" ] || [ ! -s "$legacy" ]; }; then
+        echo "$unified"
+    elif [ -f "$legacy" ] && [ -s "$legacy" ]; then
+        echo "$legacy"
+    elif [ -f "$unified" ] && [ -s "$unified" ]; then
+        echo "$unified"
+    else
+        echo "$legacy"
+    fi
+}
+
+# Installa un token in una cartella antigravity-cli nel formato appropriato (legacy o unified)
+install_cli_token() {
+    local src_token="$1"
+    local cli_dir="$2"
+    [ -f "$src_token" ] && [ -s "$src_token" ] || return 1
+    mkdir -p "$cli_dir"
+
+    local unified="$cli_dir/antigravity-oauth-token-unified"
+    local unified_sess="$cli_dir/antigravity-oauth-token-unified-session"
+    local legacy="$cli_dir/antigravity-oauth-token"
+
+    if is_unified_token "$src_token"; then
+        if [ "$src_token" != "$unified" ] && ! cmp -s "$src_token" "$unified" 2>/dev/null; then
+            cp "$src_token" "$unified"
+        fi
+        chmod 600 "$unified"
+        touch "$unified_sess"
+        chmod 600 "$unified_sess"
+        rm -f "$legacy"
+    else
+        if [ "$src_token" != "$legacy" ] && ! cmp -s "$src_token" "$legacy" 2>/dev/null; then
+            cp "$src_token" "$legacy"
+        fi
+        chmod 600 "$legacy"
+        rm -f "$unified" "$unified_sess"
+    fi
+}
+
 # ------------------------------------------------------------------------------
 # Configurazione Ambiente Unificato per Profilo
 # Condivide integralmente cronologia, conversazioni (/resume) e configurazioni
@@ -326,10 +380,8 @@ setup_unified_links() {
 
     # Il token Google è l'UNICA cosa specifica del profilo: copialo isolatamente
     local prof_token="$PROFILES_DIR/$name/token.json"
-    local dst_token="$p_cli/antigravity-oauth-token"
     if [ -f "$prof_token" ] && [ -s "$prof_token" ]; then
-        cp "$prof_token" "$dst_token"
-        chmod 600 "$dst_token"
+        install_cli_token "$prof_token" "$p_cli"
     fi
 }
 
@@ -374,21 +426,24 @@ safe_sync_token() {
     fi
 
     # Aggiorna anche la home isolata se presente e diversa dal file sorgente
-    local p_home_token="$target_dir/home/.gemini/antigravity-cli/antigravity-oauth-token"
-    if [ -d "$target_dir/home/.gemini/antigravity-cli" ] && [ "$src_token" != "$p_home_token" ] && ! cmp -s "$src_token" "$p_home_token"; then
-        cp "$src_token" "$p_home_token"
-        chmod 600 "$p_home_token"
+    local p_home_cli="$target_dir/home/.gemini/antigravity-cli"
+    if [ -d "$p_home_cli" ]; then
+        install_cli_token "$target_token" "$p_home_cli"
     fi
     return 0
 }
 
 # Sincronizza il token attivo corrente al profilo attivo
 auto_sync_active() {
-    if [ -f "$ACTIVE_FILE" ] && [ -f "$AGY_REAL_TOKEN" ] && [ -s "$AGY_REAL_TOKEN" ]; then
+    if [ -f "$ACTIVE_FILE" ]; then
         local active_name
         active_name="$(cat "$ACTIVE_FILE" 2>/dev/null || true)"
         if [ -n "$active_name" ] && [ -d "$PROFILES_DIR/$active_name" ]; then
-            safe_sync_token "$AGY_REAL_TOKEN" "$active_name" || true
+            local real_tok
+            real_tok="$(resolve_cli_token_file "$AGY_REAL_DIR")"
+            if [ -f "$real_tok" ] && [ -s "$real_tok" ]; then
+                safe_sync_token "$real_tok" "$active_name" || true
+            fi
         fi
     fi
 }
@@ -513,6 +568,7 @@ REAL_BIN = sys.argv[3]
 PROFILES_DIR = sys.argv[4]
 ACTIVE_FILE = sys.argv[5]
 AGY_REAL_TOKEN = sys.argv[6]
+AGY_REAL_DIR = os.path.dirname(AGY_REAL_TOKEN)
 USE_COLOR = sys.argv[7] == "1"
 
 COLORS = {
@@ -561,6 +617,50 @@ def atomic_write_bytes(path, raw_bytes, mode=0o600):
 def write_json_atomic(path, obj, mode=0o644):
     raw = (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     atomic_write_bytes(path, raw, mode=mode)
+
+
+def is_unified_token_data(data):
+    return isinstance(data, dict) and data.get("unified") is True
+
+
+def resolve_cli_token_path(cli_dir):
+    unified = os.path.join(cli_dir, "antigravity-oauth-token-unified")
+    unified_sess = os.path.join(cli_dir, "antigravity-oauth-token-unified-session")
+    legacy = os.path.join(cli_dir, "antigravity-oauth-token")
+    has_unified = os.path.isfile(unified) and os.path.getsize(unified) > 0
+    has_legacy = os.path.isfile(legacy) and os.path.getsize(legacy) > 0
+    if has_unified and (os.path.isfile(unified_sess) or not has_legacy):
+        return unified
+    if has_legacy:
+        return legacy
+    if has_unified:
+        return unified
+    return legacy
+
+
+def install_cli_token_bytes(cli_dir, raw_bytes, is_unified):
+    if not cli_dir or not os.path.isdir(cli_dir):
+        return
+    unified = os.path.join(cli_dir, "antigravity-oauth-token-unified")
+    unified_sess = os.path.join(cli_dir, "antigravity-oauth-token-unified-session")
+    legacy = os.path.join(cli_dir, "antigravity-oauth-token")
+    dst_path = unified if is_unified else legacy
+    try:
+        existing = open(dst_path, "rb").read() if os.path.isfile(dst_path) else b""
+    except Exception:
+        existing = b""
+    if existing != raw_bytes:
+        atomic_write_bytes(dst_path, raw_bytes, mode=0o600)
+    if is_unified:
+        if not os.path.isfile(unified_sess):
+            open(unified_sess, "a").close()
+        os.chmod(unified_sess, 0o600)
+        if os.path.isfile(legacy):
+            os.unlink(legacy)
+    else:
+        for stale in (unified, unified_sess):
+            if os.path.isfile(stale):
+                os.unlink(stale)
 
 
 def extract_email(data, allow_network=False):
@@ -634,7 +734,7 @@ def short_tier_name(tier_name):
     return tier_name
 
 
-def sync_refreshed_bytes(refreshed_bytes, guard_email, targets):
+def sync_refreshed_bytes(refreshed_bytes, guard_email, targets, cli_dirs=None):
     if not refreshed_bytes:
         return False
     try:
@@ -664,6 +764,14 @@ def sync_refreshed_bytes(refreshed_bytes, guard_email, targets):
             existing = b""
         if existing != refreshed_bytes:
             atomic_write_bytes(target_path, refreshed_bytes, mode=0o600)
+
+    is_unified = is_unified_token_data(refreshed_data)
+    for cli_dir, target_guard_email in (cli_dirs or []):
+        if not cli_dir or not os.path.isdir(cli_dir):
+            continue
+        if target_guard_email and target_guard_email != refreshed_email:
+            continue
+        install_cli_token_bytes(cli_dir, refreshed_bytes, is_unified)
     return True
 
 
@@ -676,10 +784,20 @@ def probe_acp_token(token_path, real_bin, timeout=12.0):
     try:
         cli_dir = os.path.join(tmp_h, ".gemini", "antigravity-cli")
         os.makedirs(cli_dir, exist_ok=True)
-        probe_tok_path = os.path.join(cli_dir, "antigravity-oauth-token")
         with open(token_path, "rb") as src:
             orig_bytes = src.read()
-        atomic_write_bytes(probe_tok_path, orig_bytes, mode=0o600)
+        try:
+            orig_data = json.loads(orig_bytes.decode("utf-8"))
+        except Exception:
+            orig_data = {}
+        is_unified = is_unified_token_data(orig_data)
+        install_cli_token_bytes(cli_dir, orig_bytes, is_unified)
+        probe_tok_path = os.path.join(
+            cli_dir, "antigravity-oauth-token-unified" if is_unified else "antigravity-oauth-token"
+        )
+        alt_tok_path = os.path.join(
+            cli_dir, "antigravity-oauth-token" if is_unified else "antigravity-oauth-token-unified"
+        )
 
         env = os.environ.copy()
         env["HOME"] = tmp_h
@@ -773,11 +891,13 @@ def probe_acp_token(token_path, real_bin, timeout=12.0):
 
         tier = (result.get("_meta") or {}).get("antigravity", {}).get("tier") or {}
         refreshed_bytes = None
-        if os.path.isfile(probe_tok_path):
-            with open(probe_tok_path, "rb") as f:
-                new_bytes = f.read()
-            if new_bytes and new_bytes != orig_bytes:
-                refreshed_bytes = new_bytes
+        for cand_path in (probe_tok_path, alt_tok_path):
+            if os.path.isfile(cand_path) and os.path.getsize(cand_path) > 0:
+                with open(cand_path, "rb") as f:
+                    new_bytes = f.read()
+                if new_bytes and new_bytes != orig_bytes:
+                    refreshed_bytes = new_bytes
+                break
 
         return {
             "status": "ok",
@@ -928,7 +1048,7 @@ def run_list():
 
     if not names:
         print(c("Nessun profilo account configurato.", "yellow"))
-        tok_data = read_json_safe(AGY_REAL_TOKEN)
+        tok_data = read_json_safe(resolve_cli_token_path(AGY_REAL_DIR))
         if tok_data is not None:
             email = extract_email(tok_data, allow_network=not OFFLINE)
             print(f"Sessione Google rilevata per: {c(email, 'green')}")
@@ -947,7 +1067,8 @@ def run_list():
                 for fut, rec in futures.items():
                     rec["probe"] = fut.result()
 
-        real_tok_data = read_json_safe(AGY_REAL_TOKEN)
+        real_tok_path = resolve_cli_token_path(AGY_REAL_DIR)
+        real_tok_data = read_json_safe(real_tok_path)
         real_tok_email = extract_email(real_tok_data, allow_network=False) if real_tok_data else ""
         if real_tok_email == "sconosciuto":
             real_tok_email = ""
@@ -958,16 +1079,14 @@ def run_list():
             pr = rec["probe"]
             if pr["status"] == "ok" and pr.get("refreshed_bytes"):
                 guard_email = rec["meta_email"] or (rec["email"] if "@" in rec["email"] else "")
-                p_home_tok = os.path.join(
-                    PROFILES_DIR, rec["name"], "home", ".gemini", "antigravity-cli", "antigravity-oauth-token"
+                p_home_cli = os.path.join(
+                    PROFILES_DIR, rec["name"], "home", ".gemini", "antigravity-cli"
                 )
-                targets = [
-                    (rec["token_file"], False, guard_email),
-                    (p_home_tok, True, guard_email),
-                ]
+                targets = [(rec["token_file"], False, guard_email)]
+                cli_dirs = [(p_home_cli, guard_email)]
                 if rec["is_active"]:
-                    targets.append((AGY_REAL_TOKEN, False, real_tok_email or guard_email))
-                if sync_refreshed_bytes(pr["refreshed_bytes"], guard_email, targets):
+                    cli_dirs.append((AGY_REAL_DIR, real_tok_email or guard_email))
+                if sync_refreshed_bytes(pr["refreshed_bytes"], guard_email, targets, cli_dirs=cli_dirs):
                     new_data = read_json_safe(rec["token_file"])
                     if new_data:
                         tok_obj = new_data.get("token") if isinstance(new_data.get("token"), dict) else {}
@@ -1087,7 +1206,8 @@ def run_whoami():
     print(c("=== Account Google Attivo per AGY ===", "bold"))
     print(f"Profilo predefinito : {c(active_name, 'cyan', 'bold')}")
 
-    tok_data = read_json_safe(AGY_REAL_TOKEN)
+    active_real_token = resolve_cli_token_path(AGY_REAL_DIR)
+    tok_data = read_json_safe(active_real_token)
     if tok_data is not None:
         email = extract_email(tok_data, allow_network=not OFFLINE)
         tok_obj = tok_data.get("token") if isinstance(tok_data.get("token"), dict) else {}
@@ -1096,23 +1216,24 @@ def run_whoami():
 
         probe_res = {"status": "offline"}
         if not OFFLINE and REAL_BIN:
-            probe_res = probe_acp_token(AGY_REAL_TOKEN, REAL_BIN)
+            probe_res = probe_acp_token(active_real_token, REAL_BIN)
             if probe_res["status"] == "ok" and probe_res.get("refreshed_bytes"):
                 guard = email if "@" in email else ""
-                targets = [(AGY_REAL_TOKEN, False, guard)]
+                targets = []
+                cli_dirs = [(AGY_REAL_DIR, guard)]
                 if active_name != "<nessuno>":
                     prof_dir = os.path.join(PROFILES_DIR, active_name)
                     prof_meta = read_json_safe(os.path.join(prof_dir, "meta.json")) or {}
                     prof_email = (prof_meta.get("email") or "").strip()
                     if prof_email and prof_email == guard:
                         targets.append((os.path.join(prof_dir, "token.json"), False, prof_email))
-                        targets.append((
-                            os.path.join(prof_dir, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-                            True,
+                        cli_dirs.append((
+                            os.path.join(prof_dir, "home", ".gemini", "antigravity-cli"),
                             prof_email,
                         ))
-                if sync_refreshed_bytes(probe_res["refreshed_bytes"], guard, targets):
-                    refreshed = read_json_safe(AGY_REAL_TOKEN)
+                if sync_refreshed_bytes(probe_res["refreshed_bytes"], guard, targets, cli_dirs=cli_dirs):
+                    active_real_token = resolve_cli_token_path(AGY_REAL_DIR)
+                    refreshed = read_json_safe(active_real_token)
                     if refreshed:
                         tok_obj = refreshed.get("token") if isinstance(refreshed.get("token"), dict) else {}
                         is_exp, exp_human = parse_expiry(tok_obj.get("expiry", ""))
@@ -1267,14 +1388,16 @@ cmd_save() {
     fi
     validate_profile_name "$name" || return 1
 
-    if [ ! -f "$AGY_REAL_TOKEN" ] || [ ! -s "$AGY_REAL_TOKEN" ]; then
-        echo -e "${C_RED}Errore:${C_RESET} Nessun token trovato in $AGY_REAL_TOKEN."
+    local real_token
+    real_token="$(resolve_cli_token_file "$AGY_REAL_DIR")"
+    if [ ! -f "$real_token" ] || [ ! -s "$real_token" ]; then
+        echo -e "${C_RED}Errore:${C_RESET} Nessun token trovato in $AGY_REAL_DIR."
         echo -e "Esegui prima il login con '${C_BOLD}agya login $name${C_RESET}'."
         return 1
     fi
 
     local info
-    info="$(parse_token_info "$AGY_REAL_TOKEN")"
+    info="$(parse_token_info "$real_token")"
     local email
     email="$(echo "$info" | python3 -c "import sys, json; print(json.load(sys.stdin).get('email', 'sconosciuto'))")"
 
@@ -1285,7 +1408,7 @@ cmd_save() {
 
     mkdir -p "$PROFILES_DIR/$name"
     chmod 700 "$PROFILES_DIR/$name"
-    cp "$AGY_REAL_TOKEN" "$PROFILES_DIR/$name/token.json"
+    cp "$real_token" "$PROFILES_DIR/$name/token.json"
     chmod 600 "$PROFILES_DIR/$name/token.json"
 
     write_profile_meta "$PROFILES_DIR/$name/meta.json" "$name" "$email" "saved_at"
@@ -1334,16 +1457,14 @@ cmd_switch() {
     auto_sync_active
 
     # 2. Copia il token del profilo di destinazione nel percorso globale
-    mkdir -p "$AGY_REAL_DIR"
-    cp "$prof_token" "$AGY_REAL_TOKEN"
-    chmod 600 "$AGY_REAL_TOKEN"
+    install_cli_token "$prof_token" "$AGY_REAL_DIR"
     echo "$target_name" > "$ACTIVE_FILE"
 
     # 3. Assicura l'integrità dei collegamenti unificati
     setup_unified_links "$target_name"
 
     local email
-    email="$(get_token_email "$AGY_REAL_TOKEN")"
+    email="$(get_token_email "$(resolve_cli_token_file "$AGY_REAL_DIR")")"
     [ -z "$email" ] && email="$(get_profile_email "$target_name")"
 
     echo -e "${C_GREEN}✓ Passato all'account '${C_BOLD}$target_name${C_RESET}${C_GREEN}' con successo!${C_RESET}"
@@ -1402,7 +1523,8 @@ cmd_add() {
     # Esegui il binario nativo nell'ambiente isolato temporaneo
     HOME="$login_workspace" "$REAL_BIN" || true
 
-    local token_result="$login_workspace/.gemini/antigravity-cli/antigravity-oauth-token"
+    local token_result
+    token_result="$(resolve_cli_token_file "$login_workspace/.gemini/antigravity-cli")"
     if [ -f "$token_result" ] && [ -s "$token_result" ]; then
         local new_email
         new_email="$(get_token_email "$token_result")"
@@ -1536,13 +1658,14 @@ cmd_run() {
     AGY_ACCOUNT="$name" HOME="$p_home" "$REAL_BIN" "${transformed_args[@]}" || exit_code=$?
 
     # Sincronizza eventuali token rinnovati (rigoroso controllo email)
-    local p_token="$p_home/.gemini/antigravity-cli/antigravity-oauth-token"
+    local p_cli="$p_home/.gemini/antigravity-cli"
+    local p_token
+    p_token="$(resolve_cli_token_file "$p_cli")"
     if [ -f "$p_token" ] && [ -s "$p_token" ]; then
         if safe_sync_token "$p_token" "$name"; then
             # Se questo account era anche quello predefinito globale, aggiorna anche il file reale
             if [ -f "$ACTIVE_FILE" ] && [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$name" ]; then
-                cp "$p_token" "$AGY_REAL_TOKEN"
-                chmod 600 "$AGY_REAL_TOKEN"
+                install_cli_token "$p_token" "$AGY_REAL_DIR"
             fi
         fi
     fi
